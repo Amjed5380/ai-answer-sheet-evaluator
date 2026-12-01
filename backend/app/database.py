@@ -1,0 +1,97 @@
+import sqlalchemy as sa
+from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy.dialects.postgresql import JSONB
+from app.config import settings
+from app.utils.logging_config import logger
+
+# Native PostgreSQL JSONB type for high-performance indexing of extraction & rubric data
+JSONType = JSONB
+
+
+def _get_normalized_db_url(raw_url: str) -> str:
+    """
+    Ensures PostgreSQL connection URLs use the psycopg2 driver.
+    Converts 'postgresql://' to 'postgresql+psycopg2://' if needed.
+    """
+    clean_url = raw_url.strip().strip('"\'')
+    if clean_url.startswith("postgresql://"):
+        return clean_url.replace("postgresql://", "postgresql+psycopg2://", 1)
+    return clean_url
+
+
+# Check whether a valid PostgreSQL URL has been configured
+raw_url = settings.DATABASE_URL.strip().strip('"\'')
+is_configured = (
+    bool(raw_url)
+    and "PASTE_YOUR_SUPABASE" not in raw_url
+    and raw_url.startswith(("postgresql://", "postgresql+psycopg2://"))
+)
+
+if is_configured:
+    db_url = _get_normalized_db_url(raw_url)
+    # Production-grade PostgreSQL connection pooling
+    engine = sa.create_engine(
+        db_url,
+        future=True,
+        pool_pre_ping=True,       # Verifies connection health before checkout (fixes idle disconnects)
+        pool_recycle=300,         # Recycles connections every 5 minutes to prevent stale cloud sockets
+        pool_size=10,             # Persistent connection pool size
+        max_overflow=20,          # Extra burst connections under high traffic
+    )
+else:
+    # Unconnected placeholder PostgreSQL engine so module imports succeed before .env is filled;
+    # no network call happens until get_db() or init_db() is invoked, both of which fail fast below.
+    engine = sa.create_engine(
+        "postgresql+psycopg2://unconfigured:unconfigured@localhost:5432/unconfigured",
+        future=True,
+    )
+
+SessionLocal = sessionmaker(
+    autocommit=False,
+    autoflush=False,
+    bind=engine,
+    future=True,
+)
+
+Base = declarative_base()
+
+
+def get_db():
+    """FastAPI dependency yielding PostgreSQL database sessions."""
+    if not is_configured:
+        raise ValueError(
+            "DATABASE_URL in .env is not configured for PostgreSQL. "
+            "Please add your Supabase PostgreSQL connection string into .env."
+        )
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def init_db():
+    """
+    Initialize PostgreSQL tables safely on application startup.
+    create_all is strictly non-destructive: it only creates tables that do not already exist.
+    """
+    if not is_configured:
+        raise ValueError(
+            "DATABASE_URL in .env is not configured for PostgreSQL. "
+            "Please replace it with your Supabase PostgreSQL connection string."
+        )
+    import app.models  # noqa: F401 - ensure models are imported and registered with Base
+
+    # Safe logging: mask credentials even if malformed
+    safe_url_str = str(engine.url)
+    if "@" in safe_url_str and "://" in safe_url_str:
+        scheme, rest = safe_url_str.split("://", 1)
+        _, host_part = rest.rsplit("@", 1)
+        safe_db_url = f"{scheme}://***:***@{host_part}"
+    else:
+        safe_db_url = engine.url.render_as_string(hide_password=True)
+
+    logger.info(f"Connecting to PostgreSQL database: {safe_db_url}...")
+
+    Base.metadata.create_all(bind=engine)
+    logger.info("PostgreSQL database tables verified and initialized successfully.")

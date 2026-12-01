@@ -1,0 +1,151 @@
+from sqlalchemy import (
+    Column,
+    Integer,
+    String,
+    Float,
+    Text,
+    DateTime,
+    ForeignKey,
+    func,
+)
+from sqlalchemy.orm import relationship
+from app.database import Base, JSONType
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, index=True)
+    email = Column(String(255), unique=True, index=True, nullable=False)
+    name = Column(String(255), nullable=False)
+    hashed_password = Column(String(255), nullable=False)
+    role = Column(String(50), nullable=False, default="student")  # "teacher" or "student"
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    # Relationships
+    baskets = relationship("Basket", back_populates="creator", cascade="all, delete-orphan")
+    answer_sheets = relationship("AnswerSheet", back_populates="student")
+    overrides = relationship("TeacherOverride", back_populates="teacher", cascade="all, delete-orphan")
+    chat_messages = relationship("ChatMessage", back_populates="user", cascade="all, delete-orphan")
+
+
+class Basket(Base):
+    __tablename__ = "baskets"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(255), nullable=False)
+    subject = Column(String(255), nullable=False)
+    class_name = Column(String(255), nullable=True)
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    # Relationships
+    creator = relationship("User", back_populates="baskets")
+    reference_documents = relationship("ReferenceDocument", back_populates="basket", cascade="all, delete-orphan")
+    answer_sheets = relationship("AnswerSheet", back_populates="basket", cascade="all, delete-orphan")
+    similarity_flags = relationship("SimilarityFlag", back_populates="basket", cascade="all, delete-orphan")
+
+
+class ReferenceDocument(Base):
+    __tablename__ = "reference_documents"
+
+    id = Column(Integer, primary_key=True, index=True)
+    basket_id = Column(Integer, ForeignKey("baskets.id", ondelete="CASCADE"), nullable=False, index=True)
+    doc_type = Column(String(50), nullable=False)  # "answer_key", "marking_scheme", "lecture_notes"
+    file_name = Column(String(255), nullable=False)
+    file_path = Column(String(512), nullable=False)
+    uploaded_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    # Relationships
+    basket = relationship("Basket", back_populates="reference_documents")
+
+
+class AnswerSheet(Base):
+    __tablename__ = "answer_sheets"
+
+    id = Column(Integer, primary_key=True, index=True)
+    basket_id = Column(Integer, ForeignKey("baskets.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    student_name = Column(String(255), nullable=True)
+    roll_number = Column(String(100), nullable=True, index=True)
+    pdf_path = Column(String(512), nullable=False)
+    extracted_data = Column(JSONType, nullable=True)  # Full ExtractionResult JSON
+    status = Column(String(50), nullable=False, default="uploaded")  # "uploaded", "extracted", "evaluated", "reviewed"
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    # Relationships
+    basket = relationship("Basket", back_populates="answer_sheets")
+    student = relationship("User", back_populates="answer_sheets")
+    evaluations = relationship("Evaluation", back_populates="answer_sheet", cascade="all, delete-orphan")
+    chat_messages = relationship("ChatMessage", back_populates="answer_sheet", cascade="all, delete-orphan")
+
+
+class Evaluation(Base):
+    __tablename__ = "evaluations"
+
+    id = Column(Integer, primary_key=True, index=True)
+    answer_sheet_id = Column(Integer, ForeignKey("answer_sheets.id", ondelete="CASCADE"), nullable=False, index=True)
+    question_number = Column(String(50), nullable=False, index=True)
+    sub_question = Column(String(50), nullable=True)
+    max_marks = Column(Float, nullable=False)
+    awarded_marks = Column(Float, nullable=False)
+    step_breakdown = Column(JSONType, nullable=True)  # Detailed step marks / deductions breakdown
+    feedback = Column(Text, nullable=True)
+    evidence = Column(JSONType, nullable=True)  # Quotes, key match, reference excerpts
+    confidence = Column(Float, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    # Relationships
+    answer_sheet = relationship("AnswerSheet", back_populates="evaluations")
+    overrides = relationship("TeacherOverride", back_populates="evaluation", cascade="all, delete-orphan")
+
+
+class TeacherOverride(Base):
+    __tablename__ = "teacher_overrides"
+
+    id = Column(Integer, primary_key=True, index=True)
+    evaluation_id = Column(Integer, ForeignKey("evaluations.id", ondelete="CASCADE"), nullable=False, index=True)
+    teacher_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    original_marks = Column(Float, nullable=False)
+    overridden_marks = Column(Float, nullable=False)
+    reason = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    # Relationships
+    evaluation = relationship("Evaluation", back_populates="overrides")
+    teacher = relationship("User", back_populates="overrides")
+
+
+class SimilarityFlag(Base):
+    __tablename__ = "similarity_flags"
+
+    id = Column(Integer, primary_key=True, index=True)
+    basket_id = Column(Integer, ForeignKey("baskets.id", ondelete="CASCADE"), nullable=False, index=True)
+    sheet_a_id = Column(Integer, ForeignKey("answer_sheets.id", ondelete="CASCADE"), nullable=False, index=True)
+    sheet_b_id = Column(Integer, ForeignKey("answer_sheets.id", ondelete="CASCADE"), nullable=False, index=True)
+    question_number = Column(String(50), nullable=False, index=True)
+    similarity_score = Column(Float, nullable=False)
+    flag_type = Column(String(50), nullable=False)  # "exact", "paraphrase", "shared_error"
+    evidence = Column(JSONType, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    # Relationships
+    basket = relationship("Basket", back_populates="similarity_flags")
+    sheet_a = relationship("AnswerSheet", foreign_keys=[sheet_a_id])
+    sheet_b = relationship("AnswerSheet", foreign_keys=[sheet_b_id])
+
+
+class ChatMessage(Base):
+    __tablename__ = "chat_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    answer_sheet_id = Column(Integer, ForeignKey("answer_sheets.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    sender = Column(String(50), nullable=False)  # "student" or "assistant"
+    message = Column(Text, nullable=False)
+    sources = Column(JSONType, nullable=True)  # Grounding citations, chunks, question numbers
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    # Relationships
+    answer_sheet = relationship("AnswerSheet", back_populates="chat_messages")
+    user = relationship("User", back_populates="chat_messages")
