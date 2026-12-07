@@ -1,11 +1,144 @@
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
-from typing import Literal, Optional, List
+from typing import Any, Dict, Literal, Optional, List
 
 class StudentMetadata(BaseModel):
     name: Optional[str] = Field(None, description="Student's name if written on the answer sheet, else null")
     roll_number: Optional[str] = Field(None, description="Student's roll/registration number if written, else null")
     total_pages_processed: int = Field(..., description="Total number of pages processed in the PDF")
+
+class TableRow(BaseModel):
+    """Represents a single horizontal row of cells inside an extracted table."""
+    cells: List[str] = Field(
+        default_factory=list,
+        description="Cell texts in left-to-right column order aligned with table_headers. Use '' for empty cells."
+    )
+
+
+class TableColumn(BaseModel):
+    """Column metadata inside a strictly preserved handwritten table."""
+    column_index: int = Field(..., ge=0, description="0-based left-to-right column index")
+    column_id: str = Field(..., description="Stable column identifier such as 'col_0', 'col_1'")
+    header: str = Field(default="", description="Exact column header title written by the student, or '' if untitled")
+
+
+class TableCellSegment(BaseModel):
+    """Logical segment inside a table cell (keeps headings separate from explanations/examples)."""
+    segment_type: str = Field(
+        default="text",
+        description="Segment kind inside cell: 'heading', 'explanation', 'example', 'bullet', or 'text'"
+    )
+    text: str = Field(default="", description="Verbatim text of this segment")
+
+
+class TableCell(BaseModel):
+    """Single physical table cell with strict row/column coordinates, line-level text, and segments."""
+    column_index: int = Field(..., ge=0, description="0-based column index matching columns list")
+    column_id: str = Field(..., description="Matching column_id from columns list (e.g. 'col_1')")
+    row_span: int = Field(default=1, ge=1, description="Number of vertically merged rows (default 1)")
+    col_span: int = Field(default=1, ge=1, description="Number of horizontally merged columns (default 1)")
+    text: str = Field(default="", description="Complete cell text verbatim preserving line breaks ('' if empty cell)")
+    lines: List[str] = Field(
+        default_factory=list,
+        description="Individual handwritten lines inside this cell in exact top-to-bottom order"
+    )
+    segments: List[TableCellSegment] = Field(
+        default_factory=list,
+        description="Ordered logical segments inside the cell (separate multiple logical points, headings, and explanations)"
+    )
+    bounding_box: Optional[List[int]] = Field(
+        default=None,
+        description="Optional normalized [ymin, xmin, ymax, xmax] bounding box (0-1000) only when derived from image; null if unavailable"
+    )
+    uncertain: bool = Field(default=False, description="True if any part of this cell contains [illegible] or uncertain text")
+    ocr_confidence: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0,
+        description="Optional confidence score (0.0-1.0) if available, else null"
+    )
+
+
+class StructuredTableRow(BaseModel):
+    """Explicitly indexed physical table row preserving cell boundaries and reading order."""
+    row_index: int = Field(..., ge=0, description="0-based physical data row index top-to-bottom")
+    cells: List[TableCell] = Field(default_factory=list, description="Ordered cells belonging to this physical row")
+
+
+class LogicalTableCell(BaseModel):
+    """One column's answer point inside a logical comparison/data point."""
+    column_index: int = Field(..., ge=0, description="0-based column index matching columns list")
+    column_id: str = Field(..., description="Matching column_id from columns list")
+    text: str = Field(default="", description="Verbatim text for this single logical point in this column")
+    lines: List[str] = Field(default_factory=list, description="Handwritten lines making up this logical point")
+    segment_type: str = Field(
+        default="point",
+        description="Logical point kind: 'point', 'heading', 'explanation', 'example', or 'empty'"
+    )
+    uncertain: bool = Field(default=False, description="True if part of this point is illegible or uncertain")
+
+
+class LogicalPointRow(BaseModel):
+    """Represents one distinct logical row/comparison point across columns, even if stacked inside a shared physical row."""
+    point_id: int = Field(..., ge=1, description="1-based sequential logical point number top-to-bottom")
+    physical_row_index: Optional[int] = Field(
+        default=None, ge=0,
+        description="0-based physical row index where this logical point appears, if applicable"
+    )
+    cells: List[LogicalTableCell] = Field(
+        default_factory=list,
+        description="Left-to-right cells aligned 1-to-1 with columns"
+    )
+
+
+class StructuredTable(BaseModel):
+    """Strict structural table representation preserving physical rows, columns, cells, lines, segments, and logical points."""
+    table_id: str = Field(..., description="Unique table identifier within the answer, e.g. 'q1_table_1'")
+    page_number: int = Field(..., ge=1, description="1-based page number where the table appears")
+    table_title: Optional[str] = Field(default=None, description="Title/caption written for the table if any, else null")
+    visual_type: str = Field(default="comparison_table", description="Table subtype: 'comparison_table', 'data_table', 'matrix', etc.")
+    column_count: int = Field(..., ge=1, description="Detected column count (do not assume 2 columns)")
+    row_count: int = Field(..., ge=0, description="Detected number of physical data rows")
+    columns: List[TableColumn] = Field(default_factory=list, description="Ordered left-to-right column definitions (headers row)")
+    rows: List[StructuredTableRow] = Field(default_factory=list, description="Ordered physical data rows top-to-bottom")
+    logical_points: List[LogicalPointRow] = Field(
+        default_factory=list,
+        description="Ordered logical comparison/data points (1 per distinct point, never merging two distinct points into one row)"
+    )
+    extraction_confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0, description="Optional overall table confidence (0.0-1.0)")
+
+
+class DiagramComponent(BaseModel):
+    """One labeled box, node, block, or region inside a student's drawn diagram."""
+    id: str = Field(..., description="Unique component ID within this diagram, e.g. 'component_1'")
+    label: str = Field(..., description="Exact label written by the student (preserve typos/mistakes verbatim)")
+    position: Optional[str] = Field(default=None, description="Spatial placement such as 'top', 'middle', 'bottom_left', 'inside_memory_area'")
+    container_id: Optional[str] = Field(default=None, description="Parent enclosing component id if nested inside another box, else null")
+
+
+class DiagramConnection(BaseModel):
+    """Explicit arrow, line, or connection between two diagram components preserving direction & mistakes."""
+    source: str = Field(..., description="Source component id (or label if unboxed)")
+    target: str = Field(..., description="Target component id (or label if unboxed)")
+    direction: str = Field(
+        default="one_way",
+        description="Arrow direction as drawn: 'one_way' (source -> target), 'bidirectional' (double-headed), or 'undirected' (plain line without arrowheads)"
+    )
+    orientation: Optional[str] = Field(default=None, description="'vertical', 'horizontal', or 'diagonal'")
+    label: Optional[str] = Field(default=None, description="Optional text label written on/beside the arrow")
+    uncertain: bool = Field(default=False, description="True if arrow connection or arrowhead is ambiguous/unclear")
+
+
+class StructuredDiagram(BaseModel):
+    """Structured representation of a handwritten diagram, flowchart, circuit, or architecture figure."""
+    visual_type: str = Field(default="block_diagram", description="Diagram classification such as 'block_diagram', 'flowchart', 'circuit', 'uml_diagram'")
+    visual_description: str = Field(
+        ...,
+        description="Concise factual description covering: subject, components, spatial placement/containment, every arrow's start/end/direction, and preserved student mistakes"
+    )
+    components: List[DiagramComponent] = Field(default_factory=list, description="All visible drawn components/boxes/nodes with exact written labels")
+    connections: List[DiagramConnection] = Field(default_factory=list, description="All explicit arrows and connector lines between components")
+    labels: List[str] = Field(default_factory=list, description="Additional standalone labels written in/around the figure")
+    uncertain_elements: List[str] = Field(default_factory=list, description="Illegible labels or ambiguous arrow connections")
+
 
 class ContentBlock(BaseModel):
     type: str = Field(
@@ -20,16 +153,63 @@ class ContentBlock(BaseModel):
     # Visual block fields (when type == 'visual')
     visual_type: Optional[str] = Field(
         None,
-        description="For 'visual' blocks: Type of visual: diagram, flowchart, graph, circuit, table, data structure, sketch, etc."
+        description="For 'visual' blocks: Type of visual: table, block_diagram, flowchart, graph, circuit, uml_diagram, sketch, etc."
     )
     exact_labels_written: List[str] = Field(
         default_factory=list,
-        description="For 'visual' blocks: Every exact label, text, number, variable, or symbol written inside or next to the visual"
+        description="For 'visual' blocks without structured_diagram/structured_table: every exact label, variable, or symbol written inside/next to the visual"
     )
     detailed_description: Optional[str] = Field(
         None,
-        description="For 'visual' blocks: Objective, highly detailed description of shapes, arrows, arrow directions, axes, connections, values, components, and layout"
+        description="For 'visual' blocks without structured_diagram: concise objective description of visual layout and connections"
     )
+    table_headers: List[str] = Field(
+        default_factory=list,
+        description="Legacy/summary column header titles (auto-synced from structured_table when structured_table is provided)."
+    )
+    table_rows: List[TableRow] = Field(
+        default_factory=list,
+        description="Legacy/summary rows (auto-synced from structured_table.logical_points or rows when structured_table is provided)."
+    )
+    structured_table: Optional[StructuredTable] = Field(
+        default=None,
+        description="For table visuals: strict structural table with headers/columns, physical rows, logical_points, line-level text, and segments."
+    )
+    structured_diagram: Optional[StructuredDiagram] = Field(
+        default=None,
+        description="For non-table visual diagrams/flowcharts/circuits: structured components, spatial relationships, arrow connections, labels, and uncertainties."
+    )
+
+    @model_validator(mode="after")
+    def sync_table_fields(self) -> "ContentBlock":
+        """Backfill summary/legacy visual fields deterministically from structured_table and structured_diagram."""
+        if self.structured_table is not None:
+            if not self.table_headers and self.structured_table.columns:
+                self.table_headers = [col.header for col in self.structured_table.columns]
+            if not self.table_rows:
+                if self.structured_table.logical_points:
+                    self.table_rows = [
+                        TableRow(cells=[c.text for c in pt.cells])
+                        for pt in self.structured_table.logical_points
+                    ]
+                elif self.structured_table.rows:
+                    self.table_rows = [
+                        TableRow(cells=[c.text for c in row.cells])
+                        for row in self.structured_table.rows
+                    ]
+        if self.structured_diagram is not None:
+            if not self.detailed_description and self.structured_diagram.visual_description:
+                self.detailed_description = self.structured_diagram.visual_description
+            if not self.exact_labels_written:
+                merged_labels: List[str] = []
+                for comp in self.structured_diagram.components:
+                    if comp.label and comp.label not in merged_labels:
+                        merged_labels.append(comp.label)
+                for lbl in self.structured_diagram.labels:
+                    if lbl and lbl not in merged_labels:
+                        merged_labels.append(lbl)
+                self.exact_labels_written = merged_labels
+        return self
 
 class VisualDescription(BaseModel):
     """Retained for backward compatibility and visual helper representations."""
@@ -98,6 +278,75 @@ class Answer(BaseModel):
 class ExtractionResult(BaseModel):
     student_metadata: StudentMetadata = Field(..., description="Student and document metadata")
     answers: List[Answer] = Field(default_factory=list, description="List of segmented answers extracted question-wise with ordered content blocks")
+
+
+class CompactTableRepair(BaseModel):
+    """Lean schema for high-accuracy single-page table extraction (expanded deterministically in Python)."""
+    table_title: Optional[str] = Field(default=None, description="Table title/caption if written, else null")
+    headers: List[str] = Field(..., description="Exact column header titles from the top row of the table")
+    rows: List[TableRow] = Field(
+        default_factory=list,
+        description="One entry per distinct horizontal table row / comparison point top-to-bottom. Never merge two distinct points into one row."
+    )
+
+
+class CompactContentBlock(BaseModel):
+    """Low-token whole-PDF content block for Gemini extraction before deterministic structural expansion."""
+    type: str = Field(..., description="'text' or 'visual'")
+    text: Optional[str] = Field(default=None, description="Verbatim text for 'text' blocks, null for 'visual'")
+    visual_type: Optional[str] = Field(default=None, description="For 'visual': 'table', 'block_diagram', 'flowchart', 'circuit', etc.")
+    table_title: Optional[str] = Field(default=None, description="For 'table' visuals: table title if written")
+    table_headers: List[str] = Field(default_factory=list, description="For 'table' visuals: exact column header titles left-to-right")
+    table_rows: List[TableRow] = Field(
+        default_factory=list,
+        description="For 'table' visuals: one entry per distinct horizontal row or comparison point top-to-bottom"
+    )
+    structured_diagram: Optional[StructuredDiagram] = Field(
+        default=None,
+        description="For non-table visuals (diagrams, flowcharts, circuits): components, connections, description, labels, uncertainties"
+    )
+    exact_labels_written: List[str] = Field(default_factory=list, description="Only when structured_diagram is null")
+    detailed_description: Optional[str] = Field(default=None, description="Concise factual visual description")
+
+
+class CompactAnswer(BaseModel):
+    question_number: str = Field(..., description="Question label as written, e.g. '1', '2(a)', 'Q3'")
+    page_numbers: List[int] = Field(..., description="1-based page numbers where this answer appears")
+    content_blocks: List[CompactContentBlock] = Field(default_factory=list)
+    legibility_notes: Optional[str] = Field(default=None)
+
+
+class CompactExtractionResult(BaseModel):
+    """Lean whole-PDF extraction result converted deterministically into canonical ExtractionResult."""
+    student_metadata: StudentMetadata
+    answers: List[CompactAnswer] = Field(default_factory=list)
+
+    def to_canonical(self) -> ExtractionResult:
+        canon_answers: List[Answer] = []
+        for ans in self.answers:
+            canon_blocks: List[ContentBlock] = []
+            for blk in ans.content_blocks:
+                canon_blocks.append(
+                    ContentBlock(
+                        type=blk.type,
+                        text=blk.text,
+                        visual_type=blk.visual_type,
+                        exact_labels_written=blk.exact_labels_written,
+                        detailed_description=blk.detailed_description,
+                        table_headers=blk.table_headers,
+                        table_rows=blk.table_rows,
+                        structured_diagram=blk.structured_diagram,
+                    )
+                )
+            canon_answers.append(
+                Answer(
+                    question_number=ans.question_number,
+                    page_numbers=ans.page_numbers,
+                    content_blocks=canon_blocks,
+                    legibility_notes=ans.legibility_notes,
+                )
+            )
+        return ExtractionResult(student_metadata=self.student_metadata, answers=canon_answers)
 
 # API response wrapper models
 class TokenUsage(BaseModel):
@@ -226,3 +475,117 @@ class ReferenceDocumentResponse(BaseModel):
     file_path: str
     uploaded_at: Optional[datetime] = None
     chunks_indexed: Optional[int] = None
+
+
+# ------------------------------------------------------------------------------
+# Answer Sheet & Evaluation Schemas (Step 4)
+# ------------------------------------------------------------------------------
+
+class StepMarkItem(BaseModel):
+    criterion: str = Field(..., description="Short rubric criterion or point checked")
+    max_marks: float = Field(..., ge=0.0)
+    awarded_marks: float = Field(..., ge=0.0)
+    comment: str = Field(default="", description="Brief note on how marks were awarded or deducted")
+
+
+class ScoringUnitEval(BaseModel):
+    """One independently markable scoring unit mapped from the official rubric to the student's answer."""
+    scoring_unit_id: str = Field(..., description="Stable unique ID within this question, e.g. 'q1_fod_1', 'q2_a_def'")
+    expected_concept: str = Field(..., description="Expected concept, point, or criterion from the marking scheme")
+    student_evidence: str = Field(default="", description="Exact point or quote from the student's answer, or '' if omitted")
+    is_correct: bool = Field(default=False, description="True if valid/satisfied, False if missing or incorrect")
+    marks_available: float = Field(default=0.0, ge=0.0, description="Official marks available for this single scoring unit")
+    marks_awarded: float = Field(default=0.0, ge=0.0, description="Marks awarded (0 to marks_available; supports partial credit)")
+    reason: str = Field(default="", description="Brief note if partial/deducted, else 'Valid'")
+    missing_or_incorrect: str = Field(default="", description="Specific missing or wrong concept if marks_awarded < marks_available")
+
+
+class RubricCategoryEval(BaseModel):
+    """One independent rubric category / subcriterion containing its independently scored units."""
+    criterion_id: str = Field(..., description="Stable category identifier from the rubric, e.g. 'q1_cat_1', 'q2_part_a'")
+    criterion_description: str = Field(..., description="Category or subcriterion name from the official scheme")
+    category_max_marks: float = Field(default=0.0, ge=0.0, description="Official maximum marks for this category")
+    scoring_units: List[ScoringUnitEval] = Field(
+        default_factory=list,
+        description="Individually evaluated scoring units belonging exclusively to this category"
+    )
+
+
+class QuestionEvaluationOutput(BaseModel):
+    """Concise, structured rubric-aware grading output for one question."""
+    max_marks: float = Field(..., gt=0.0)
+    awarded_marks: float = Field(..., ge=0.0)
+    categories: List[RubricCategoryEval] = Field(
+        default_factory=list,
+        description="Structured rubric categories containing independently evaluated scoring units. Required whenever rubric points exist."
+    )
+    step_breakdown: List[StepMarkItem] = Field(
+        default_factory=list,
+        description="Flat summary breakdown (auto-derived from categories when categories are provided)."
+    )
+    missing_points: List[str] = Field(
+        default_factory=list,
+        description="Empty [] if full marks; otherwise concise missing concepts from the rubric",
+    )
+    incorrect_points: List[str] = Field(
+        default_factory=list,
+        description="Empty [] if none; otherwise concise technically inaccurate points in student's answer",
+    )
+    deduction_reasons: List[str] = Field(
+        default_factory=list,
+        description="Empty [] if full marks awarded; otherwise brief bullet reasons why marks were deducted",
+    )
+    improvement_feedback: str = Field(
+        default="",
+        description="Concise 1-2 line feedback when marks are deducted; empty '' or 'Full marks awarded.' when full marks.",
+    )
+    confidence: float = Field(default=0.9, ge=0.0, le=1.0)
+
+
+class SingleQuestionBatchEval(QuestionEvaluationOutput):
+    """Evaluation result for one question inside a batched multi-question LLM call."""
+    question_label: str = Field(..., description="Exact question label provided in the prompt, e.g. '1', '2', '6'")
+
+
+class BatchEvaluationOutput(BaseModel):
+    """Batched evaluation output grading multiple questions in a single LLM request."""
+    evaluations: List[SingleQuestionBatchEval] = Field(default_factory=list)
+
+
+class EvaluationItemResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    answer_sheet_id: int
+    question_number: str
+    sub_question: Optional[str] = None
+    max_marks: float
+    awarded_marks: float
+    step_breakdown: Optional[List[Dict[str, Any]]] = None
+    feedback: Optional[str] = None
+    evidence: Optional[Dict[str, Any]] = None
+    confidence: Optional[float] = None
+    created_at: Optional[datetime] = None
+
+
+class AnswerSheetSummaryResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    basket_id: int
+    student_id: Optional[int] = None
+    student_name: Optional[str] = None
+    roll_number: Optional[str] = None
+    pdf_path: str
+    status: str
+    created_at: Optional[datetime] = None
+    total_awarded_marks: float = 0.0
+    total_max_marks: float = 0.0
+    evaluated_questions: int = 0
+    official_total_marks: Optional[float] = None
+    rubric_warnings: List[str] = Field(default_factory=list)
+
+
+class AnswerSheetDetailResponse(AnswerSheetSummaryResponse):
+    extracted_data: Optional[Dict[str, Any]] = None
+    evaluations: List[EvaluationItemResponse] = Field(default_factory=list)

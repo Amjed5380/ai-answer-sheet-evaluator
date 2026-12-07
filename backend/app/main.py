@@ -6,6 +6,7 @@ from app.database import init_db, engine
 from app.api.auth_routes import router as auth_router
 from app.api.basket_routes import router as basket_router
 from app.api.extraction_routes import router as extraction_router
+from app.api.sheet_routes import router as sheet_router
 from app.utils.logging_config import logger
 
 @asynccontextmanager
@@ -56,6 +57,7 @@ app.add_middleware(
 
 app.include_router(auth_router)
 app.include_router(basket_router)
+app.include_router(sheet_router)
 app.include_router(extraction_router)
 
 @app.get("/")

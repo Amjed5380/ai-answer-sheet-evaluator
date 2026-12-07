@@ -1,6 +1,7 @@
 import io
 from pathlib import Path
-from typing import Tuple, Dict, Any
+from typing import Tuple, Dict, Any, Optional, List
+import pymupdf
 import pypdf
 from app.config import settings
 from app.utils.logging_config import logger
@@ -65,3 +66,35 @@ class PDFService:
             data = f.read()
             
         return PDFService.validate_pdf_bytes(data, filename=path.name)
+
+    @staticmethod
+    def render_page_image(
+        pdf_bytes: bytes,
+        page_number: int,
+        dpi: int = 220,
+        crop_bbox: Optional[List[int]] = None,
+    ) -> bytes:
+        """
+        Render a single 1-based PDF page (or normalized [ymin, xmin, ymax, xmax] 0-1000 crop)
+        to high-clarity PNG bytes for targeted table or diagram re-extraction.
+        """
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            if page_number < 1 or page_number > len(doc):
+                raise PDFValidationError(f"Page number {page_number} out of range (1..{len(doc)}).")
+            page = doc[page_number - 1]
+            clip = None
+            if crop_bbox and len(crop_bbox) == 4:
+                rect = page.rect
+                ymin, xmin, ymax, xmax = [max(0, min(1000, int(v))) for v in crop_bbox]
+                if xmax > xmin and ymax > ymin:
+                    clip = pymupdf.Rect(
+                        rect.width * (xmin / 1000.0),
+                        rect.height * (ymin / 1000.0),
+                        rect.width * (xmax / 1000.0),
+                        rect.height * (ymax / 1000.0),
+                    )
+            pix = page.get_pixmap(dpi=dpi, clip=clip, alpha=False)
+            return pix.tobytes("png")
+        finally:
+            doc.close()

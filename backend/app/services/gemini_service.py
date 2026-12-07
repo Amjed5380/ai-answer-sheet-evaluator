@@ -3,16 +3,19 @@ import json
 import tempfile
 import os
 from pathlib import Path
-from typing import Tuple, Dict, Any, Optional
+from typing import Tuple, Dict, Any, Optional, Type, TypeVar
 from google import genai
 from google.genai import types
-from google.genai.errors import APIError
+from google.genai.errors import APIError, ClientError
+from pydantic import BaseModel
 
 from app.config import settings
-from app.schemas import ExtractionResult, TokenUsage
+from app.schemas import CompactExtractionResult, ExtractionResult, TokenUsage
 from app.prompts.extraction_prompt import EXACT_SYSTEM_INSTRUCTION, ADDITIONAL_EXTRACTION_GUIDELINES
 from app.utils.logging_config import logger, log_api_metrics
 from app.utils.retry import execute_with_retry, GeminiExtractionError
+
+T = TypeVar("T", bound=BaseModel)
 
 class GeminiService:
     def __init__(self, api_key: Optional[str] = None, model: Optional[str] = None):
@@ -27,6 +30,78 @@ class GeminiService:
 
     def is_configured(self) -> bool:
         return bool(self.api_key and self.client is not None)
+
+    def _build_generate_config(
+        self,
+        response_schema: Type[BaseModel],
+        system_instruction: str = EXACT_SYSTEM_INSTRUCTION,
+        use_high_res: bool = False,
+        include_optional_tuning: bool = True,
+    ) -> types.GenerateContentConfig:
+        kwargs: Dict[str, Any] = {
+            "system_instruction": system_instruction,
+            "temperature": 0.0,
+            "response_mime_type": "application/json",
+            "response_schema": response_schema,
+        }
+        if include_optional_tuning and use_high_res and hasattr(types, "MediaResolution"):
+            kwargs["media_resolution"] = types.MediaResolution.MEDIA_RESOLUTION_HIGH
+        return types.GenerateContentConfig(**kwargs)
+
+    def _generate_with_config_fallback(self, content_parts: list, schema: Type[T], operation_name: str, use_high_res: bool = True):
+        config = self._build_generate_config(response_schema=schema, use_high_res=use_high_res, include_optional_tuning=True)
+
+        def _call_gemini(cfg: types.GenerateContentConfig):
+            return self.client.models.generate_content(
+                model=self.model_name,
+                contents=content_parts,
+                config=cfg,
+            )
+
+        try:
+            return execute_with_retry(lambda: _call_gemini(config), operation_name=operation_name)
+        except ClientError as ce:
+            if "INVALID_ARGUMENT" in str(ce) or getattr(ce, "code", None) == 400:
+                logger.warning(
+                    f"Model '{self.model_name}' rejected optional tuning config ({ce}); retrying with base schema config."
+                )
+                base_cfg = self._build_generate_config(
+                    response_schema=schema, use_high_res=False, include_optional_tuning=False
+                )
+                return execute_with_retry(lambda: _call_gemini(base_cfg), operation_name=operation_name)
+            raise
+
+    def extract_structured_from_image(
+        self,
+        image_bytes: bytes,
+        prompt: str,
+        schema: Type[T],
+        mime_type: str = "image/png",
+    ) -> Tuple[T, TokenUsage, float, int]:
+        """Targeted single-page or region extraction from high-DPI PNG bytes for surgical repair."""
+        import time
+        if not self.is_configured():
+            raise GeminiExtractionError(
+                "Gemini API is not configured. Please set GEMINI_API_KEY in your .env file."
+            )
+
+        start_time = time.time()
+        img_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+        prompt_part = types.Part.from_text(text=prompt)
+        response, retries = self._generate_with_config_fallback(
+            content_parts=[img_part, prompt_part],
+            schema=schema,
+            operation_name=f"Gemini Targeted {schema.__name__}",
+            use_high_res=True,
+        )
+        duration = time.time() - start_time
+        usage = TokenUsage(
+            input_tokens=getattr(response.usage_metadata, "prompt_token_count", None) if hasattr(response, "usage_metadata") and response.usage_metadata else None,
+            output_tokens=getattr(response.usage_metadata, "candidates_token_count", None) if hasattr(response, "usage_metadata") and response.usage_metadata else None,
+            total_tokens=getattr(response.usage_metadata, "total_token_count", None) if hasattr(response, "usage_metadata") and response.usage_metadata else None,
+        )
+        parsed = self._parse_structured_response(response, schema)
+        return parsed, usage, duration, retries
 
     def extract_from_pdf_bytes(
         self,
@@ -52,7 +127,6 @@ class GeminiService:
         use_files_api = file_size >= settings.INLINE_BYTES_THRESHOLD_BYTES
 
         try:
-            # Prepare contents
             prompt_text = (
                 f"{ADDITIONAL_EXTRACTION_GUIDELINES}\n\n"
                 f"Please transcribe and digitize the attached student answer sheet '{filename}' "
@@ -62,7 +136,6 @@ class GeminiService:
 
             if use_files_api:
                 logger.info(f"File size {file_size / (1024*1024):.1f}MB >= 20MB. Using Gemini Files API for upload...")
-                # Write to a secure temporary file to upload via Files API
                 with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp_file:
                     tmp_file.write(pdf_bytes)
                     tmp_path = tmp_file.name
@@ -85,28 +158,16 @@ class GeminiService:
                 )
                 content_parts = [pdf_part, prompt_part]
 
-            # Configure Generation Request: Temperature 0.0, Structured Output
-            config = types.GenerateContentConfig(
-                system_instruction=EXACT_SYSTEM_INSTRUCTION,
-                temperature=0.0,
-                response_mime_type="application/json",
-                response_schema=ExtractionResult,
-            )
-
-            # Function executed with retry backoff
-            def _call_gemini():
-                return self.client.models.generate_content(
-                    model=self.model_name,
-                    contents=content_parts,
-                    config=config,
-                )
-
             logger.info(f"Dispatching single-pass extraction request to model '{self.model_name}'...")
-            response, retries = execute_with_retry(_call_gemini, operation_name="Gemini PDF Extraction")
+            response, retries = self._generate_with_config_fallback(
+                content_parts=content_parts,
+                schema=CompactExtractionResult,
+                operation_name="Gemini PDF Extraction",
+                use_high_res=False,
+            )
 
             duration = time.time() - start_time
 
-            # Extract usage metadata
             usage = TokenUsage(
                 input_tokens=getattr(response.usage_metadata, "prompt_token_count", None) if hasattr(response, "usage_metadata") and response.usage_metadata else None,
                 output_tokens=getattr(response.usage_metadata, "candidates_token_count", None) if hasattr(response, "usage_metadata") and response.usage_metadata else None,
@@ -122,8 +183,8 @@ class GeminiService:
                 usage=usage.model_dump(),
             )
 
-            # Validate extraction result
-            extraction_result = self._parse_and_validate_response(response)
+            compact_result = self._parse_structured_response(response, CompactExtractionResult)
+            extraction_result = compact_result.to_canonical()
             return extraction_result, usage, duration, retries
 
         except Exception as e:
@@ -152,28 +213,22 @@ class GeminiService:
                 except Exception as cleanup_err:
                     logger.warning(f"Failed to cleanup uploaded file {uploaded_file.name}: {cleanup_err}")
 
-    def _parse_and_validate_response(self, response) -> ExtractionResult:
-        """
-        Parses and validates the Gemini response against ExtractionResult.
-        Supports both response.parsed and raw JSON fallback.
-        """
-        # If SDK parsed it directly
+    def _parse_structured_response(self, response, schema: Type[T]) -> T:
+        """Parse and validate a Gemini JSON response against any Pydantic schema."""
         if hasattr(response, "parsed") and response.parsed is not None:
-            if isinstance(response.parsed, ExtractionResult):
+            if isinstance(response.parsed, schema):
                 return response.parsed
             try:
                 if isinstance(response.parsed, dict):
-                    return ExtractionResult.model_validate(response.parsed)
+                    return schema.model_validate(response.parsed)
             except Exception as e:
-                logger.warning(f"Could not directly validate response.parsed: {e}. Falling back to text.")
+                logger.warning(f"Could not directly validate response.parsed for {schema.__name__}: {e}. Falling back to text.")
 
-        # Fallback to response.text parsing
         raw_text = response.text
         if not raw_text:
             raise GeminiExtractionError("Gemini returned an empty response.")
 
         clean_text = raw_text.strip()
-        # Clean any accidental markdown code fences
         if clean_text.startswith("```json"):
             clean_text = clean_text[7:]
         elif clean_text.startswith("```"):
@@ -183,7 +238,11 @@ class GeminiService:
         clean_text = clean_text.strip()
 
         try:
-            return ExtractionResult.model_validate_json(clean_text)
+            return schema.model_validate_json(clean_text)
         except Exception as val_err:
-            logger.error(f"Failed to validate JSON response against ExtractionResult schema: {val_err}")
+            logger.error(f"Failed to validate JSON response against {schema.__name__} schema: {val_err}")
             raise GeminiExtractionError(f"Model output did not conform to the required JSON schema: {val_err}")
+
+    def _parse_and_validate_response(self, response) -> ExtractionResult:
+        """Parses and validates the Gemini response against ExtractionResult."""
+        return self._parse_structured_response(response, ExtractionResult)

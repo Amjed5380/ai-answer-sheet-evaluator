@@ -5,7 +5,24 @@ from pathlib import Path
 from typing import Dict, Any, Optional
 
 from app.config import settings
-from app.schemas import ExtractionResponse, ExtractionResult, TokenUsage
+from app.prompts.extraction_prompt import (
+    TARGETED_DIAGRAM_REEXTRACT_PROMPT,
+    TARGETED_TABLE_REEXTRACT_PROMPT,
+)
+from app.schemas import (
+    CompactTableRepair,
+    ExtractionResponse,
+    ExtractionResult,
+    StructuredDiagram,
+    StructuredTable,
+    TokenUsage,
+)
+from app.services.extraction_validator import (
+    BlockValidationIssue,
+    build_structured_table_from_rows,
+    normalize_extraction_result,
+    validate_extraction_result,
+)
 from app.services.pdf_service import PDFService, PDFValidationError
 from app.services.gemini_service import GeminiService
 from app.utils.logging_config import logger
@@ -14,14 +31,131 @@ class ExtractionService:
     def __init__(self, gemini_service: Optional[GeminiService] = None):
         self.gemini_service = gemini_service or GeminiService()
 
+    def _repair_flagged_blocks(
+        self,
+        pdf_bytes: bytes,
+        extraction_result: ExtractionResult,
+        issues: list[BlockValidationIssue],
+        max_repairs: int = 3,
+    ) -> float:
+        """
+        Render ONLY the flagged PDF page at 220 DPI and re-extract a single table or diagram
+        without re-sending the whole multi-page PDF. Returns extra Gemini duration seconds.
+        """
+        extra_duration = 0.0
+        repaired_count = 0
+        for issue in issues:
+            if not issue.needs_reextract or repaired_count >= max_repairs:
+                continue
+            try:
+                block = extraction_result.answers[issue.answer_index].content_blocks[issue.block_index]
+                crop_bbox = None
+                if issue.kind == "table" and block.structured_table and block.structured_table.rows:
+                    bboxes = [
+                        c.bounding_box
+                        for r in block.structured_table.rows
+                        for c in r.cells
+                        if c.bounding_box and len(c.bounding_box) == 4
+                    ]
+                    if bboxes:
+                        crop_bbox = [
+                            max(0, min(b[0] for b in bboxes) - 60),
+                            max(0, min(b[1] for b in bboxes) - 40),
+                            min(1000, max(b[2] for b in bboxes) + 40),
+                            min(1000, max(b[3] for b in bboxes) + 40),
+                        ]
+
+                img_bytes = PDFService.render_page_image(
+                    pdf_bytes,
+                    page_number=issue.page_number,
+                    dpi=280,
+                    crop_bbox=crop_bbox,
+                )
+                issues_summary = "; ".join(issue.reasons)
+                if issue.kind == "table":
+                    prompt = TARGETED_TABLE_REEXTRACT_PROMPT.format(
+                        page_number=issue.page_number,
+                        question_number=issue.question_number,
+                        issues=issues_summary,
+                    )
+                    repaired, _, dur, _ = self.gemini_service.extract_structured_from_image(
+                        image_bytes=img_bytes,
+                        prompt=prompt,
+                        schema=CompactTableRepair,
+                    )
+                    repaired_st: Optional[StructuredTable] = None
+                    if isinstance(repaired, CompactTableRepair):
+                        existing_id = (
+                            block.structured_table.table_id
+                            if block.structured_table
+                            else f"q{issue.question_number}_table_1"
+                        )
+                        repaired_st = build_structured_table_from_rows(
+                            headers=repaired.headers,
+                            rows=repaired.rows,
+                            table_id=existing_id,
+                            page_number=issue.page_number,
+                            table_title=repaired.table_title,
+                        )
+                    elif isinstance(repaired, StructuredTable):
+                        repaired.page_number = issue.page_number
+                        repaired_st = repaired
+
+                    if repaired_st is not None:
+                        old_st = block.structured_table
+                        old_headers_blank = bool(
+                            old_st and old_st.columns and all(not (c.header or "").strip() for c in old_st.columns)
+                        )
+                        new_headers_ok = any((c.header or "").strip() for c in repaired_st.columns)
+                        old_pts = len(old_st.logical_points) if old_st else 0
+                        new_pts = len(repaired_st.logical_points)
+                        if old_st is None or (new_headers_ok and (old_headers_blank or new_pts >= old_pts)):
+                            block.structured_table = repaired_st
+                            block.table_headers = []
+                            block.table_rows = []
+                            extra_duration += dur
+                            repaired_count += 1
+                            logger.info(
+                                f"Targeted page-{issue.page_number} table repair succeeded for Q{issue.question_number} "
+                                f"(cols={repaired_st.column_count}, rows={len(repaired_st.rows)}, logical_points={len(repaired_st.logical_points)})."
+                            )
+                elif issue.kind == "diagram":
+                    prompt = TARGETED_DIAGRAM_REEXTRACT_PROMPT.format(
+                        page_number=issue.page_number,
+                        question_number=issue.question_number,
+                        issues=issues_summary,
+                    )
+                    repaired, _, dur, _ = self.gemini_service.extract_structured_from_image(
+                        image_bytes=img_bytes,
+                        prompt=prompt,
+                        schema=StructuredDiagram,
+                    )
+                    if isinstance(repaired, StructuredDiagram):
+                        block.structured_diagram = repaired
+                        block.exact_labels_written = []
+                        block.detailed_description = None
+                        extra_duration += dur
+                        repaired_count += 1
+                        logger.info(
+                            f"Targeted page-{issue.page_number} diagram repair succeeded for Q{issue.question_number} "
+                            f"(components={len(repaired.components)}, connections={len(repaired.connections)})."
+                        )
+            except Exception as repair_err:
+                logger.warning(
+                    f"Targeted {issue.kind} re-extraction skipped/failed on page {issue.page_number} "
+                    f"(Q{issue.question_number}): {repair_err}"
+                )
+        return extra_duration
+
     def process_pdf(self, pdf_bytes: bytes, filename: str) -> ExtractionResponse:
         """
         Executes end-to-end extraction pipeline:
         1. Validates PDF format, size, and page count
         2. Dispatches whole-document single-pass request to Gemini
-        3. Validates structured ExtractionResult schema
-        4. Saves extraction output to extracted_results/
-        5. Returns structured ExtractionResponse
+        3. Normalizes and validates table/diagram/text structure
+        4. Runs targeted single-page high-DPI image repair only on flagged tables/diagrams
+        5. Saves extraction output to extracted_results/
+        6. Returns structured ExtractionResponse with any remaining validation warnings
         """
         # Step 1: Validate PDF
         pdf_meta = PDFService.validate_pdf_bytes(pdf_bytes, filename=filename)
@@ -36,7 +170,17 @@ class ExtractionService:
         if extraction_result.student_metadata.total_pages_processed <= 0:
             extraction_result.student_metadata.total_pages_processed = pdf_meta["page_count"]
 
-        # Step 3: Save results locally
+        # Step 3: Normalize deterministically & validate structure
+        normalize_extraction_result(extraction_result)
+        report = validate_extraction_result(extraction_result)
+
+        # Step 4: Surgical single-page re-extraction for any flagged tables/diagrams
+        if any(issue.needs_reextract for issue in report.block_issues):
+            duration += self._repair_flagged_blocks(pdf_bytes, extraction_result, report.block_issues)
+            normalize_extraction_result(extraction_result)
+            report = validate_extraction_result(extraction_result, verify_multiline_tables=False)
+
+        # Step 5: Save results locally
         saved_filepath = self._save_extraction_result(
             filename=filename,
             extraction=extraction_result,
@@ -45,7 +189,7 @@ class ExtractionService:
             model=self.gemini_service.model_name
         )
 
-        # Step 4: Construct and return response
+        # Step 6: Construct and return response
         return ExtractionResponse(
             success=True,
             model=self.gemini_service.model_name,
@@ -53,7 +197,7 @@ class ExtractionService:
             usage=usage,
             extraction=extraction_result,
             saved_file=saved_filepath.name if saved_filepath else None,
-            warnings=[]
+            warnings=report.warnings,
         )
 
     def _save_extraction_result(

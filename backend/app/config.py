@@ -59,6 +59,9 @@ class Settings(BaseSettings):
     # Evaluator and Chat LLM models (must be set in .env before calling evaluation)
     LLM_MODEL: str = Field(default="")
     LLM_FALLBACK_MODEL: str = Field(default="")
+    LLM_FALLBACK_ENABLED: bool = Field(default=True)
+    LLM_TIMEOUT_SECONDS: float = Field(default=90.0)
+    LLM_MAX_RETRIES: int = Field(default=2)
     CHAT_MODEL: str = Field(default="")
 
     # ---------------------------------------------------------
@@ -121,7 +124,7 @@ class Settings(BaseSettings):
         if not model:
             raise ValueError(
                 "LLM_MODEL is not configured in .env. "
-                "Please specify an evaluator model ID (e.g. meta-llama/llama-3.3-70b-instruct:free or google/gemini-2.0-flash-exp:free)."
+                "Please specify an evaluator model ID (e.g. nvidia/nemotron-3.5-lightning:free)."
             )
         return model
 

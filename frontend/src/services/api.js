@@ -1,0 +1,254 @@
+/**
+ * Centralized authenticated API client for AI Answer Sheet Evaluator.
+ * Automatically attaches JWT Bearer tokens from localStorage.
+ */
+
+const TOKEN_KEY = 'ai_evaluator_token';
+const USER_KEY = 'ai_evaluator_user';
+
+export function getStoredToken() {
+  return localStorage.getItem(TOKEN_KEY);
+}
+
+export function getStoredUser() {
+  try {
+    const raw = localStorage.getItem(USER_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveAuthSession(token, user) {
+  localStorage.setItem(TOKEN_KEY, token);
+  localStorage.setItem(USER_KEY, JSON.stringify(user));
+}
+
+export function clearAuthSession() {
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(USER_KEY);
+}
+
+async function apiRequest(path, options = {}) {
+  const token = getStoredToken();
+  const headers = { ...(options.headers || {}) };
+
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  // Only set JSON content-type when body is not FormData
+  if (options.body && !(options.body instanceof FormData) && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+
+  const res = await fetch(path, {
+    ...options,
+    headers,
+  });
+
+  if (options.rawResponse) {
+    if (!res.ok) {
+      let msg = `Request failed (${res.status})`;
+      try {
+        const errJson = await res.json();
+        msg = errJson.detail || msg;
+      } catch {
+        // ignore JSON parse failure on binary error
+      }
+      throw new Error(msg);
+    }
+    return res;
+  }
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401) {
+      clearAuthSession();
+    }
+    throw new Error(data.detail || `Request failed with status ${res.status}`);
+  }
+  return data;
+}
+
+// -----------------------------------------------------------------------------
+// Auth API
+// -----------------------------------------------------------------------------
+
+export async function registerUser({ name, email, password, role }) {
+  const data = await apiRequest('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({ name, email, password, role }),
+  });
+  saveAuthSession(data.access_token, data.user);
+  return data;
+}
+
+export async function loginUser({ email, password }) {
+  const data = await apiRequest('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email, password }),
+  });
+  saveAuthSession(data.access_token, data.user);
+  return data;
+}
+
+export async function fetchCurrentUser() {
+  return apiRequest('/api/auth/me');
+}
+
+export async function listRegisteredStudents() {
+  return apiRequest('/api/auth/students');
+}
+
+// -----------------------------------------------------------------------------
+// Teacher Exam Baskets & Reference Materials API
+// -----------------------------------------------------------------------------
+
+export async function listBaskets() {
+  return apiRequest('/api/baskets');
+}
+
+export async function createBasket({ name, subject, class_name }) {
+  return apiRequest('/api/baskets', {
+    method: 'POST',
+    body: JSON.stringify({ name, subject, class_name: class_name || null }),
+  });
+}
+
+export async function getBasket(basketId) {
+  return apiRequest(`/api/baskets/${basketId}`);
+}
+
+export async function deleteBasket(basketId) {
+  return apiRequest(`/api/baskets/${basketId}`, { method: 'DELETE' });
+}
+
+export async function listReferences(basketId) {
+  return apiRequest(`/api/baskets/${basketId}/references`);
+}
+
+export async function uploadReference(basketId, docType, file) {
+  const formData = new FormData();
+  formData.append('doc_type', docType);
+  formData.append('file', file);
+  return apiRequest(`/api/baskets/${basketId}/references`, {
+    method: 'POST',
+    body: formData,
+  });
+}
+
+export async function deleteReference(basketId, docId) {
+  return apiRequest(`/api/baskets/${basketId}/references/${docId}`, {
+    method: 'DELETE',
+  });
+}
+
+// -----------------------------------------------------------------------------
+// Teacher Answer Sheets & AI Evaluation API
+// -----------------------------------------------------------------------------
+
+export async function listBasketSheets(basketId) {
+  return apiRequest(`/api/baskets/${basketId}/sheets`);
+}
+
+export async function uploadAnswerSheet(basketId, { file, studentEmail, studentName, rollNumber }) {
+  const formData = new FormData();
+  formData.append('file', file);
+  if (studentEmail) formData.append('student_email', studentEmail);
+  if (studentName) formData.append('student_name', studentName);
+  if (rollNumber) formData.append('roll_number', rollNumber);
+
+  return apiRequest(`/api/baskets/${basketId}/sheets`, {
+    method: 'POST',
+    body: formData,
+  });
+}
+
+export async function getSheetDetail(sheetId) {
+  return apiRequest(`/api/sheets/${sheetId}`);
+}
+
+export async function fetchSheetPdfBlobUrl(sheetId) {
+  const res = await apiRequest(`/api/sheets/${sheetId}/pdf`, { rawResponse: true });
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}
+
+export async function digitizeSheet(sheetId) {
+  return apiRequest(`/api/sheets/${sheetId}/digitize`, { method: 'POST' });
+}
+
+export async function evaluateSheet(sheetId, defaultMaxMarks = 10.0) {
+  return apiRequest(`/api/sheets/${sheetId}/evaluate?default_max_marks=${defaultMaxMarks}`, {
+    method: 'POST',
+  });
+}
+
+export async function evaluateSheetStream(
+  sheetId,
+  { defaultMaxMarks = 10.0, onEvent, signal } = {}
+) {
+  const res = await apiRequest(
+    `/api/sheets/${sheetId}/evaluate/stream?default_max_marks=${defaultMaxMarks}`,
+    {
+      method: 'POST',
+      rawResponse: true,
+      signal,
+    }
+  );
+
+  if (!res.body) {
+    throw new Error('Streaming is not supported by this browser.');
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let completedSheet = null;
+
+  const processFrame = (frame) => {
+    const lines = frame.split('\n');
+    for (const line of lines) {
+      if (!line.startsWith('data:')) continue;
+      const jsonStr = line.slice(5).trim();
+      if (!jsonStr) continue;
+      const evt = JSON.parse(jsonStr);
+      if (onEvent) onEvent(evt);
+      if (evt.event === 'evaluation_failed' || evt.event === 'error') {
+        throw new Error(evt.message || evt.error || 'Streaming evaluation failed.');
+      }
+      if ((evt.event === 'evaluation_completed' || evt.event === 'completed') && evt.sheet) {
+        completedSheet = evt.sheet;
+      }
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+
+    let boundary = buffer.indexOf('\n\n');
+    while (boundary !== -1) {
+      const frame = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      if (frame.trim()) processFrame(frame);
+      boundary = buffer.indexOf('\n\n');
+    }
+  }
+
+  buffer += decoder.decode().replace(/\r\n/g, '\n');
+  if (buffer.trim()) {
+    processFrame(buffer);
+  }
+
+  if (!completedSheet) {
+    throw new Error('Evaluation stream ended before returning final results.');
+  }
+  return completedSheet;
+}
+
+export async function deleteSheet(sheetId) {
+  return apiRequest(`/api/sheets/${sheetId}`, { method: 'DELETE' });
+}

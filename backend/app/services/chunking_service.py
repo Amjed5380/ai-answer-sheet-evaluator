@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 from typing import Any, Dict, List, Optional, Tuple
 import pymupdf
@@ -17,24 +17,179 @@ class DocumentChunk:
 
 # Explicit question prefixes: "Question 1", "Question 1(a)", "Q1", "Q. 2a", "Ans 3(b)"
 _EXPLICIT_Q_PATTERN = re.compile(
-    r"(?im)^[ \t]*(?:Question|Ques\.?|Ans(?:wer)?\.?|Q\.?)\s*(\d+)"
-    r"(?:\s*\(\s*([a-zA-Z0-9]{1,4})\s*\)|\.([a-zA-Z])|([a-zA-Z])(?=[\s\):.\-]|$))?"
+    r"(?im)^[ \t]*(?:Question|Ques\.?|Ans(?:wer)?\.?|Q\.?)[ \t]*(\d+)"
+    r"(?:[ \t]*\(\s*([a-zA-Z0-9]{1,4})\s*\)|\.([a-zA-Z])|([a-zA-Z])(?=[ \t\):.\-]|$))?"
     r"[ \t]*[:.\-\)]?"
 )
 
 # Bare numbered questions (used only when explicit Q/Question headers are absent): "1(a) ...", "1. ..."
 _BARE_Q_PATTERN = re.compile(
-    r"(?m)^[ \t]*(?:(\d+)\s*\(\s*([a-zA-Z0-9]{1,4})\s*\)[ \t]*[:.\-\)]?|(\d+)\.[ \t]+(?=[A-Za-z]))"
+    r"(?m)^[ \t]*(?:(\d+)[ \t]*\(\s*([a-zA-Z0-9]{1,4})\s*\)[ \t]*[:.\-\)]?|(\d+)\.[ \t]+(?=[A-Za-z]))"
 )
 
 _MARKS_PATTERN = re.compile(
     r"(?i)(?:max(?:imum)?\s*marks?\s*[:\-]?\s*(\d+(?:\.\d+)?)|[\[\(]\s*(\d+(?:\.\d+)?)\s*marks?\s*[\]\)])"
 )
 
+_EXAM_TOTAL_PATTERN = re.compile(
+    r"(?im)(?:max(?:imum)?\.?\s*marks?|total\s*marks?)\s*[:\-=]\s*(\d+(?:\.\d+)?)"
+)
+
+_TABLE_QNO_CELL = re.compile(
+    r"(?i)^(?:Question|Ques\.?|Q\.?)?\s*(\d+)\s*(?:\(\s*([a-z0-9]{1,4})\s*\)|\.([a-z0-9]{1,4})|([a-z]))?[.\):]?$"
+)
+_NUMBER_ONLY = re.compile(r"^\d+(?:\.\d+)?$")
+
+
+@dataclass
+class RubricCategorySpec:
+    criterion_id: str
+    description: str
+    max_marks: float
+    expected_units: Optional[int] = None
+    marks_per_unit: Optional[float] = None
+
+
+@dataclass
+class RubricQuestionSpec:
+    question_no: str
+    sub_question: str
+    max_marks: float
+    categories: List[RubricCategorySpec] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+
+
+def parse_question_label(raw_label: str) -> Tuple[str, str]:
+    """
+    Normalize a question label such as 'Q1(a)', 'Question 2b', '3.', or '1(a)'
+    into (question_no, sub_question), e.g. ('1', 'a') or ('3', '').
+    """
+    cleaned = (raw_label or "").strip()
+    if not cleaned:
+        return ("unknown", "")
+
+    m = re.match(
+        r"(?i)^(?:Question|Ques\.?|Ans(?:wer)?\.?|Q\.?)?\s*(\d+)\s*"
+        r"(?:\(\s*([a-zA-Z0-9]{1,4})\s*\)|\.([a-zA-Z0-9]{1,4})|([a-zA-Z]))?",
+        cleaned,
+    )
+    if m:
+        q_no = m.group(1)
+        sub_q = (m.group(2) or m.group(3) or m.group(4) or "").lower()
+        return (q_no, sub_q)
+
+    return (cleaned.lower(), "")
+
+
+def _format_pdf_page_with_tables(page: pymupdf.Page) -> str:
+    """
+    Extract readable text from a PDF page while converting structured marking-scheme
+    or answer-key tables (e.g., Q. No. | Value Points | Marks) into explicit Question blocks
+    so structural chunking detects question numbers and official marks accurately.
+    """
+    raw_text = (page.get_text("text") or "").strip()
+    try:
+        finder = page.find_tables()
+        tables = list(finder.tables) if finder else []
+    except Exception:
+        tables = []
+
+    if not tables:
+        return raw_text
+
+    # Only reconstruct tabular rubric blocks when table columns match Q.No + Content (+ Marks)
+    reconstructed_blocks: List[str] = []
+    min_table_top = min(t.bbox[1] for t in tables)
+
+    # Extract any page header/preamble sitting visually above the first table
+    header_lines: List[str] = []
+    for block in page.get_text("blocks"):
+        # block tuple: (x0, y0, x1, y1, text, block_no, block_type)
+        if len(block) >= 5 and block[6] == 0 and block[3] <= min_table_top + 4:
+            b_txt = (block[4] or "").strip()
+            if b_txt:
+                header_lines.append(b_txt)
+
+    if header_lines:
+        reconstructed_blocks.append("\n".join(header_lines))
+
+    used_table_rows = False
+    for tbl in tables:
+        extracted_rows = tbl.extract() or []
+        if not extracted_rows or len(extracted_rows[0]) < 2:
+            continue
+
+        # Detect header row & column indices
+        first_row = [str(c or "").strip() for c in extracted_rows[0]]
+        first_lower = [c.lower() for c in first_row]
+        has_header = any(
+            k in h for h in first_lower for k in ("q. no", "q.no", "q no", "question", "marks", "value points", "answer key")
+        )
+        start_idx = 1 if has_header else 0
+
+        q_col = 0
+        marks_col = len(first_row) - 1 if len(first_row) >= 3 else -1
+        for idx, h in enumerate(first_lower):
+            if any(k in h for k in ("q. no", "q.no", "q no", "question")):
+                q_col = idx
+            if "mark" in h:
+                marks_col = idx
+
+        current_q: Optional[str] = None
+        current_marks: str = ""
+        current_body: List[str] = []
+
+        def _flush():
+            if current_q:
+                hdr = f"Question {current_q}"
+                if current_marks:
+                    hdr += f" [Max Marks: {current_marks}]"
+                body = "\n".join(p for p in current_body if p)
+                reconstructed_blocks.append(f"{hdr}\n{body}".strip())
+
+        for row in extracted_rows[start_idx:]:
+            cells = [str(c or "").strip() for c in row]
+            if not any(cells):
+                continue
+
+            q_raw = cells[q_col] if q_col < len(cells) else ""
+            q_match = _TABLE_QNO_CELL.match(q_raw)
+            m_raw = cells[marks_col] if (0 <= marks_col < len(cells) and marks_col != q_col) else ""
+            m_clean = m_raw if _NUMBER_ONLY.match(m_raw) else ""
+
+            body_parts = [
+                cells[i]
+                for i in range(len(cells))
+                if i != q_col and i != marks_col and cells[i]
+            ]
+
+            if q_match:
+                _flush()
+                used_table_rows = True
+                q_num = q_match.group(1)
+                sub_q = (q_match.group(2) or q_match.group(3) or q_match.group(4) or "").lower()
+                current_q = f"{q_num}({sub_q})" if sub_q else q_num
+                current_marks = m_clean
+                current_body = body_parts
+            elif current_q is not None:
+                # Continuation row spanning across a page/sub-row
+                current_body.extend(body_parts)
+                if m_clean and not current_marks:
+                    current_marks = m_clean
+
+        _flush()
+
+    if not used_table_rows:
+        return raw_text
+
+    return "\n\n".join(b for b in reconstructed_blocks if b).strip()
+
 
 def extract_text_from_bytes(filename: str, content: bytes) -> str:
     """
-    Extract plain text from .pdf, .txt, or .md reference materials.
+    Extract structured text from .pdf, .txt, or .md reference materials.
+    Detects tabular PDF marking schemes/answer keys automatically using PyMuPDF
+    so question numbers and official marks are preserved cleanly.
     Raises ValueError for unsupported extensions, empty files, or scanned image-only PDFs.
     """
     if not content:
@@ -51,7 +206,7 @@ def extract_text_from_bytes(filename: str, content: bytes) -> str:
             doc = pymupdf.open(stream=content, filetype="pdf")
             pages_text = []
             for page in doc:
-                txt = page.get_text("text")
+                txt = _format_pdf_page_with_tables(page)
                 if txt and txt.strip():
                     pages_text.append(txt.strip())
             doc.close()
@@ -179,6 +334,180 @@ def _parse_question_sections(text: str) -> List[Tuple[str, str, str]]:
     return sections
 
 
+def extract_exam_total_marks(text: str) -> Optional[float]:
+    """Extract the official exam maximum marks declared in a marking scheme header/preamble."""
+    if not text:
+        return None
+    # Check the header portion before the first detailed question body to avoid picking up question weights
+    m_first_q = _EXPLICIT_Q_PATTERN.search(text)
+    header_slice = text[: m_first_q.start()] if m_first_q else text[:800]
+    match = _EXAM_TOTAL_PATTERN.search(header_slice)
+    if not match:
+        match = _EXAM_TOTAL_PATTERN.search(text[:1200])
+    if not match:
+        return None
+    try:
+        val = float(match.group(1))
+        return val if val > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+_PAIR_CATEGORY_PATTERN = re.compile(
+    r"(?i)(\d+)\s+(?:valid\s+)?points?\s+(?:on|for)\s+([^;\n]+?)\s+and\s+(\d+)\s+(?:valid\s+)?points?\s+(?:on|for)\s+([^\n(]+)"
+)
+_PER_POINT_MARKS_PATTERN = re.compile(
+    r"(?i)(\d+(?:\.\d+)?)\s*marks?\s+each"
+)
+_SUBITEM_LINE_PATTERN = re.compile(
+    r"(?m)^[ \t]*([a-zA-Z])\)\s*([^\n–\-:]+?)\s*(?:–|-|:)\s*(\d+(?:\.\d+)?)\s*marks?"
+)
+
+
+def parse_rubric_structure(
+    question_no: str,
+    sub_question: str,
+    rubric_text: str,
+    max_marks: float,
+) -> RubricQuestionSpec:
+    """
+    Deterministically inspect a question's marking scheme text to identify independent
+    rubric categories, expected scoring-unit counts, and marks per unit—without hardcoding
+    any specific exam or subject.
+    """
+    spec = RubricQuestionSpec(
+        question_no=question_no,
+        sub_question=sub_question,
+        max_marks=max_marks,
+    )
+    txt = (rubric_text or "").strip()
+    if not txt:
+        return spec
+
+    q_prefix = f"q{question_no}{sub_question}"
+
+    # Pattern A: Dual/multi-category point count: e.g. "7 valid points on X and 7 valid points on Y (0.5 marks each...)"
+    pair_match = _PAIR_CATEGORY_PATTERN.search(txt)
+    if pair_match:
+        n1 = int(pair_match.group(1))
+        name1 = pair_match.group(2).strip(" .,:;")
+        n2 = int(pair_match.group(3))
+        name2 = pair_match.group(4).strip(" .,:;")
+        per_m_match = _PER_POINT_MARKS_PATTERN.search(txt)
+        per_unit = float(per_m_match.group(1)) if per_m_match else (
+            round(max_marks / (n1 + n2), 4) if max_marks > 0 and (n1 + n2) > 0 else 0.5
+        )
+        spec.categories = [
+            RubricCategorySpec(
+                criterion_id=f"{q_prefix}_cat_1",
+                description=f"{name1} ({n1} valid points × {per_unit} marks each)",
+                max_marks=round(n1 * per_unit, 2),
+                expected_units=n1,
+                marks_per_unit=per_unit,
+            ),
+            RubricCategorySpec(
+                criterion_id=f"{q_prefix}_cat_2",
+                description=f"{name2} ({n2} valid points × {per_unit} marks each)",
+                max_marks=round(n2 * per_unit, 2),
+                expected_units=n2,
+                marks_per_unit=per_unit,
+            ),
+        ]
+        spec.notes.append(
+            f"Two independent scoring categories ({n1} + {n2} = {n1 + n2} individual scoring units at {per_unit} marks each; "
+            f"never combine paired column items into 1 unit)."
+        )
+        return spec
+
+    # Pattern B: Lettered sub-items: e.g. "a) Class – 1 mark", "b) Object – 1 mark", or "a) JIT Compiler – 5 marks"
+    sub_matches = list(_SUBITEM_LINE_PATTERN.finditer(txt))
+    if len(sub_matches) >= 2:
+        for idx, sm in enumerate(sub_matches, 1):
+            letter = sm.group(1).lower()
+            title = sm.group(2).strip()
+            wt = float(sm.group(3))
+            spec.categories.append(
+                RubricCategorySpec(
+                    criterion_id=f"{q_prefix}_part_{letter}",
+                    description=f"{letter}) {title}",
+                    max_marks=wt,
+                )
+            )
+        return spec
+
+    # Pattern C: "Any N features – M mark each"
+    any_match = re.search(
+        r"(?i)any\s+(\d+)\s+([a-z0-9/\-\s]{3,40}?)\s*(?:–|-|:)\s*(\d+(?:\.\d+)?)\s*marks?\s+each",
+        txt,
+    )
+    if any_match:
+        count = int(any_match.group(1))
+        topic = any_match.group(2).strip()
+        per_unit = float(any_match.group(3))
+        spec.categories.append(
+            RubricCategorySpec(
+                criterion_id=f"{q_prefix}_any_{count}",
+                description=f"Any {count} {topic} ({per_unit} marks each; max {count} items)",
+                max_marks=round(count * per_unit, 2),
+                expected_units=count,
+                marks_per_unit=per_unit,
+            )
+        )
+        spec.notes.append(
+            f"Cap total awarded points for this category at {count} items ({round(count * per_unit, 2)} marks max)."
+        )
+        return spec
+
+    # Pattern D: Top-level section lines "Diagram – 4 marks", "Explanation – 7 marks" or itemized lines ending in "– N marks?"
+    section_lines = re.findall(
+        r"(?m)^[ \t]*([A-Za-z][A-Za-z0-9\s/,&:()]{2,55}?)\s*(?:–|-)\s*(\d+(?:\.\d+)?)\s*marks?\s*$",
+        txt,
+    )
+    if section_lines:
+        parsed_cats: List[RubricCategorySpec] = []
+        for idx, (label, wt_str) in enumerate(section_lines, 1):
+            wt = float(wt_str)
+            slug = re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")[:24] or f"sec_{idx}"
+            parsed_cats.append(
+                RubricCategorySpec(
+                    criterion_id=f"{q_prefix}_{slug}",
+                    description=label.strip(),
+                    max_marks=wt,
+                )
+            )
+        cat_sum = sum(c.max_marks for c in parsed_cats)
+        # Keep top-level sections when they sum cleanly to max_marks (or check explicit major sections like Diagram/Explanation)
+        if max_marks > 0 and abs(cat_sum - max_marks) <= 0.01:
+            spec.categories = parsed_cats
+            return spec
+        # If minor lines also appeared, filter down to lines whose sum equals max_marks
+        major = [c for c in parsed_cats if any(k in c.description.lower() for k in ("diagram", "explanation", "part"))]
+        if major and abs(sum(c.max_marks for c in major) - max_marks) <= 0.01:
+            spec.categories = major
+            return spec
+
+    return spec
+
+
+def validate_exam_rubric_totals(
+    question_max_map: Dict[str, float],
+    official_exam_total: Optional[float],
+) -> Optional[str]:
+    """
+    Validate that the sum of official question maxima matches the official examination total.
+    Returns a discrepancy warning string if they differ, else None.
+    """
+    if not official_exam_total or official_exam_total <= 0 or not question_max_map:
+        return None
+    computed_sum = round(sum(question_max_map.values()), 2)
+    if abs(computed_sum - official_exam_total) > 0.01:
+        return (
+            f"Rubric total discrepancy: sum of extracted question maxima is {computed_sum}, "
+            f"whereas the uploaded marking scheme declares Max. Marks = {official_exam_total}."
+        )
+    return None
+
+
 def chunk_reference_document(
     text: str,
     basket_id: int,
@@ -189,7 +518,7 @@ def chunk_reference_document(
     """
     Chunk a reference document appropriately for its type:
     - 'answer_key' & 'marking_scheme': structural question-by-question chunking
-      preserving question_no, sub_question, and max_marks metadata.
+      preserving question_no, sub_question, max_marks, and exam_total_marks metadata.
     - 'lecture_notes': overlapping sliding-window semantic chunks.
     """
     if doc_type not in VALID_DOC_TYPES:
@@ -199,6 +528,7 @@ def chunk_reference_document(
     chunk_idx = 0
 
     if doc_type in ("answer_key", "marking_scheme"):
+        exam_total = extract_exam_total_marks(text) or 0.0
         sections = _parse_question_sections(text)
         if sections:
             for q_no, sub_q, sec_text in sections:
@@ -217,6 +547,7 @@ def chunk_reference_document(
                                 "question_no": q_no,
                                 "sub_question": sub_q,
                                 "max_marks": max_marks,
+                                "exam_total_marks": exam_total,
                                 "chunk_index": chunk_idx,
                             },
                         )
@@ -238,6 +569,7 @@ def chunk_reference_document(
                     "question_no": "general",
                     "sub_question": "",
                     "max_marks": 0.0,
+                    "exam_total_marks": 0.0,
                     "chunk_index": chunk_idx,
                 },
             )

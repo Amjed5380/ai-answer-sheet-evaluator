@@ -171,3 +171,175 @@ def test_extraction_result_full_structure():
     assert result.answers[1].content_blocks[1].type == "visual"
     assert result.answers[1].has_visuals is True
     assert result.answers[1].page_numbers == [1, 2]
+
+
+def test_content_block_structured_table():
+    from app.schemas import ContentBlock, TableRow
+    from google.genai import _transformers
+
+    block = ContentBlock(
+        type="visual",
+        visual_type="table",
+        table_headers=["Function oriented design", "Object oriented design"],
+        table_rows=[
+            TableRow(cells=["Top-down decomposition", "Bottom-up approach"]),
+            TableRow(cells=["DFD is used", "UML is used"]),
+        ],
+        detailed_description="2-column, 2-row comparison table.",
+    )
+    assert block.table_headers == ["Function oriented design", "Object oriented design"]
+    assert len(block.table_rows) == 2
+    assert block.table_rows[0].cells[1] == "Bottom-up approach"
+
+    # Ensure Gemini SDK can still compile ExtractionResult schema cleanly
+    compiled = _transformers.t_schema(None, ExtractionResult)
+    assert compiled is not None
+
+
+def test_content_block_strict_structured_table_and_backfill():
+    from app.schemas import (
+        ContentBlock,
+        StructuredTable,
+        StructuredTableRow,
+        TableCell,
+        TableCellSegment,
+        TableColumn,
+    )
+    from google.genai import _transformers
+
+    st = StructuredTable(
+        table_id="table_1",
+        page_number=1,
+        table_title="Comparison of Design Approaches",
+        column_count=3,
+        row_count=2,
+        columns=[
+            TableColumn(column_index=0, column_id="col_0", header="Aspect"),
+            TableColumn(column_index=1, column_id="col_1", header="Function Oriented"),
+            TableColumn(column_index=2, column_id="col_2", header="Object Oriented"),
+        ],
+        rows=[
+            StructuredTableRow(
+                row_index=0,
+                cells=[
+                    TableCell(
+                        column_index=0,
+                        column_id="col_0",
+                        text="State Management",
+                        lines=["State", "Management"],
+                        segments=[TableCellSegment(segment_type="heading", text="State Management")],
+                    ),
+                    TableCell(
+                        column_index=1,
+                        column_id="col_1",
+                        text="Centralized\nShared among functions",
+                        lines=["Centralized", "Shared among functions"],
+                        segments=[
+                            TableCellSegment(segment_type="heading", text="Centralized"),
+                            TableCellSegment(segment_type="description", text="Shared among functions"),
+                        ],
+                        bounding_box=[120, 200, 190, 450],
+                        ocr_confidence=0.94,
+                    ),
+                    TableCell(
+                        column_index=2,
+                        column_id="col_2",
+                        text="",
+                        lines=[],
+                        uncertain=False,
+                    ),
+                ],
+            ),
+            StructuredTableRow(
+                row_index=1,
+                cells=[
+                    TableCell(column_index=0, column_id="col_0", text="Tools"),
+                    TableCell(column_index=1, column_id="col_1", text="DFD is [illegible]", uncertain=True),
+                    TableCell(column_index=2, column_id="col_2", text="UML", col_span=1),
+                ],
+            ),
+        ],
+    )
+
+    block = ContentBlock(
+        type="visual",
+        visual_type="table",
+        structured_table=st,
+        detailed_description="3-column, 2-row comparison table.",
+    )
+    # Validator automatically backfills table_headers and table_rows
+    assert block.table_headers == ["Aspect", "Function Oriented", "Object Oriented"]
+    assert len(block.table_rows) == 2
+    assert block.table_rows[0].cells == ["State Management", "Centralized\nShared among functions", ""]
+    assert block.structured_table.rows[1].cells[1].uncertain is True
+
+    # Verify Gemini structured output schema compiles with nested StructuredTable
+    compiled = _transformers.t_schema(None, ExtractionResult)
+    assert compiled is not None
+
+
+def test_content_block_structured_diagram_and_logical_points():
+    from app.schemas import (
+        ContentBlock,
+        DiagramComponent,
+        DiagramConnection,
+        LogicalPointRow,
+        LogicalTableCell,
+        StructuredDiagram,
+        StructuredTable,
+        TableColumn,
+    )
+    from google.genai import _transformers
+
+    st = StructuredTable(
+        table_id="q1_table_1",
+        page_number=1,
+        table_title="Comparison",
+        visual_type="comparison_table",
+        column_count=2,
+        row_count=4,
+        columns=[
+            TableColumn(column_index=0, column_id="col_1", header="Function oriented design"),
+            TableColumn(column_index=1, column_id="col_2", header="Object oriented design"),
+        ],
+        logical_points=[
+            LogicalPointRow(
+                point_id=1,
+                cells=[
+                    LogicalTableCell(column_index=0, column_id="col_1", text="Top-down decomposition"),
+                    LogicalTableCell(column_index=1, column_id="col_2", text="Bottom-up approach"),
+                ],
+            ),
+            LogicalPointRow(
+                point_id=2,
+                cells=[
+                    LogicalTableCell(column_index=0, column_id="col_1", text="DFD is used"),
+                    LogicalTableCell(column_index=1, column_id="col_2", text="UML is used"),
+                ],
+            ),
+        ],
+    )
+    tbl_block = ContentBlock(type="visual", visual_type="table", structured_table=st)
+    # logical_points take priority when backfilling table_rows
+    assert len(tbl_block.table_rows) == 2
+    assert tbl_block.table_rows[1].cells == ["DFD is used", "UML is used"]
+
+    sd = StructuredDiagram(
+        visual_type="block_diagram",
+        visual_description="JVM architecture with Class Loader above Memory Area and Execution Engine below.",
+        components=[
+            DiagramComponent(id="c1", label="class loader", position="top"),
+            DiagramComponent(id="c2", label="memory area", position="middle"),
+            DiagramComponent(id="c3", label="Native medium stack", position="inside", container_id="c2"),
+        ],
+        connections=[
+            DiagramConnection(source="c1", target="c2", direction="bidirectional", orientation="vertical"),
+        ],
+        uncertain_elements=[],
+    )
+    diag_block = ContentBlock(type="visual", visual_type="block_diagram", structured_diagram=sd)
+    assert diag_block.exact_labels_written == ["class loader", "memory area", "Native medium stack"]
+    assert "JVM architecture" in diag_block.detailed_description
+
+    compiled = _transformers.t_schema(None, ExtractionResult)
+    assert compiled is not None

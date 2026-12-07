@@ -3,7 +3,7 @@ import time
 import random
 import re
 from dataclasses import dataclass
-from typing import Type, TypeVar, Optional, Any, Tuple
+from typing import Type, TypeVar, Optional, Any, Tuple, Iterator, Dict
 from pydantic import BaseModel, ValidationError
 from openai import (
     OpenAI,
@@ -37,6 +37,8 @@ class LLMExecutionMetadata:
     duration_seconds: float
     status: str  # "success", "fallback_success", "failed"
     error_category: Optional[str] = None
+    fallback_enabled: bool = True
+    structured_output_mode: str = "json_object"
 
 
 class LLMProvider:
@@ -46,7 +48,7 @@ class LLMProvider:
     - Text and structured JSON generation
     - Pydantic schema validation with automatic 1-retry self-repair
     - Exponential-backoff retry on transient HTTP errors (429, 5xx, timeouts)
-    - Controlled multi-model fallback: switches to LLM_FALLBACK_MODEL on eligible failures
+    - Controlled multi-model fallback: switches to LLM_FALLBACK_MODEL on eligible failures (when LLM_FALLBACK_ENABLED=True)
     - Fail-fast protection: never attempts fallback on auth (401), permission (403), or bad input (400)
     - Full execution transparency: tracks metadata, duration, attempts, and model used
     - Sanitized logging (never logs API keys or secrets)
@@ -56,15 +58,22 @@ class LLMProvider:
         self,
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
-        max_retries: int = 5,
-        base_delay: float = 2.0,
+        max_retries: Optional[int] = None,
+        base_delay: float = 1.5,
+        timeout: Optional[float] = None,
+        fallback_enabled: Optional[bool] = None,
     ):
         self._api_key = api_key
         self.base_url = base_url or settings.OPENROUTER_BASE_URL
-        self.max_retries = max_retries
+        self.max_retries = max_retries if max_retries is not None else settings.LLM_MAX_RETRIES
         self.base_delay = base_delay
+        self.timeout = timeout if timeout is not None else settings.LLM_TIMEOUT_SECONDS
+        self.fallback_enabled = (
+            fallback_enabled if fallback_enabled is not None else settings.LLM_FALLBACK_ENABLED
+        )
         self._client: Optional[OpenAI] = None
         self.last_metadata: Optional[LLMExecutionMetadata] = None
+        self._last_structured_mode: str = "json_object"
 
     def _get_api_key(self) -> str:
         if self._api_key:
@@ -78,6 +87,7 @@ class LLMProvider:
             self._client = OpenAI(
                 api_key=key,
                 base_url=self.base_url,
+                timeout=self.timeout,
                 default_headers={
                     "HTTP-Referer": "http://localhost:8000",
                     "X-Title": "AI Answer Sheet Evaluator",
@@ -135,32 +145,57 @@ class LLMProvider:
 
         return False, "unexpected_error"
 
-    def _call_completions_with_retry(
+    def _create_completion_with_retry(
         self,
         model: str,
         messages: list,
         temperature: float = 0.0,
         response_format: Optional[dict] = None,
-    ) -> str:
+        stream: bool = False,
+        suppress_reasoning: bool = True,
+    ) -> Any:
         """
-        Call OpenRouter completions with exponential backoff on transient errors (429, 5xx, timeouts).
-        Fail-fast errors (401, 403, 400) abort immediately without burning retry attempts.
+        Execute OpenRouter chat.completions.create with exponential backoff on transient errors
+        (429, 5xx, timeouts). Fail-fast errors (401, 403, 400) abort immediately.
         """
-        for attempt in range(1, self.max_retries + 1):
+        use_reasoning_opt = suppress_reasoning
+        use_response_format = response_format is not None
+        self._last_structured_mode = "json_object" if use_response_format else "prompt_json"
+
+        for attempt in range(1, self.max_retries + 3):
             try:
                 kwargs: dict[str, Any] = {
                     "model": model,
                     "messages": messages,
                     "temperature": temperature,
+                    "stream": stream,
                 }
-                if response_format:
+                if use_response_format and response_format:
                     kwargs["response_format"] = response_format
+                if use_reasoning_opt:
+                    kwargs["extra_body"] = {"reasoning": {"enabled": False}}
 
-                response = self.client.chat.completions.create(**kwargs)
-                return response.choices[0].message.content or ""
+                return self.client.chat.completions.create(**kwargs)
 
-            except (AuthenticationError, PermissionDeniedError, BadRequestError) as e:
-                # Fail-fast: do not retry authentication, permission, or malformed request errors
+            except BadRequestError as e:
+                err_low = str(e).lower()
+                if use_reasoning_opt and ("reasoning" in err_low or "extra_body" in err_low):
+                    logger.warning(f"Model '{model}' rejected reasoning extra_body ({e}); retrying without it.")
+                    use_reasoning_opt = False
+                    continue
+                if use_response_format and ("response_format" in err_low or "json_object" in err_low or "json mode" in err_low):
+                    logger.warning(f"Model '{model}' does not support response_format json_object ({e}); retrying with prompt-enforced JSON.")
+                    use_response_format = False
+                    self._last_structured_mode = "prompt_json"
+                    continue
+                status_code = getattr(e, "status_code", None)
+                logger.error(
+                    f"LLM API fail-fast error on model '{model}' (status={status_code}): {type(e).__name__}. "
+                    "Aborting without retries."
+                )
+                raise
+
+            except (AuthenticationError, PermissionDeniedError) as e:
                 status_code = getattr(e, "status_code", None)
                 logger.error(
                     f"LLM API fail-fast error on model '{model}' (status={status_code}): {type(e).__name__}. "
@@ -191,6 +226,61 @@ class LLMProvider:
 
         raise RuntimeError(f"Failed LLM completion on model '{model}' after {self.max_retries} attempts.")
 
+    def _call_completions_with_retry(
+        self,
+        model: str,
+        messages: list,
+        temperature: float = 0.0,
+        response_format: Optional[dict] = None,
+    ) -> str:
+        """Non-streaming completion helper returning full message text."""
+        response = self._create_completion_with_retry(
+            model=model,
+            messages=messages,
+            temperature=temperature,
+            response_format=response_format,
+            stream=False,
+        )
+        return response.choices[0].message.content or ""
+
+    @staticmethod
+    def _extract_delta_parts(chunk: Any) -> Tuple[str, str]:
+        """Extract (reasoning_delta, content_delta) from an OpenAI/OpenRouter stream chunk."""
+        choices = getattr(chunk, "choices", None)
+        if not choices:
+            return "", ""
+        delta = getattr(choices[0], "delta", None)
+        if delta is None:
+            return "", ""
+
+        content = getattr(delta, "content", None) or ""
+        reasoning = getattr(delta, "reasoning", None) or getattr(delta, "reasoning_content", None)
+        if not reasoning:
+            extra = getattr(delta, "model_extra", None)
+            if isinstance(extra, dict):
+                reasoning = extra.get("reasoning") or extra.get("reasoning_content")
+        return (reasoning or ""), content
+
+    def _stream_completions_with_retry(
+        self,
+        model: str,
+        messages: list,
+        temperature: float = 0.0,
+        response_format: Optional[dict] = None,
+    ) -> Iterator[Tuple[str, str]]:
+        """Yield (reasoning_delta, content_delta) tuples from a streamed OpenRouter completion."""
+        stream = self._create_completion_with_retry(
+            model=model,
+            messages=messages,
+            temperature=temperature,
+            response_format=response_format,
+            stream=True,
+        )
+        for chunk in stream:
+            reasoning_delta, content_delta = self._extract_delta_parts(chunk)
+            if reasoning_delta or content_delta:
+                yield reasoning_delta, content_delta
+
     def _extract_json_text(self, raw_content: str) -> str:
         """Extract JSON from raw content, stripping markdown code fences if present."""
         text = raw_content.strip()
@@ -202,6 +292,64 @@ class LLMProvider:
         if start != -1 and end != -1 and end > start:
             return text[start : end + 1]
         return text
+
+    def _build_json_messages(
+        self,
+        prompt: str,
+        schema: Type[T],
+        system_prompt: str = "",
+    ) -> Tuple[str, list]:
+        """Build system+user message list enforcing JSON adherence to a compact Pydantic schema."""
+        schema_json = json.dumps(schema.model_json_schema(), separators=(",", ":"))
+        json_instruction = (
+            f"\n\nRespond with ONLY valid JSON adhering to this schema:\n"
+            f"{schema_json}"
+        )
+        combined_system = (system_prompt + json_instruction).strip()
+        messages = [
+            {"role": "system", "content": combined_system},
+            {"role": "user", "content": prompt},
+        ]
+        return combined_system, messages
+
+    @staticmethod
+    def _build_repair_messages(
+        combined_system: str,
+        prompt: str,
+        raw_output: str,
+        error: Exception,
+    ) -> list:
+        """Build 1-turn JSON self-repair messages after validation failure."""
+        return [
+            {"role": "system", "content": combined_system},
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": raw_output},
+            {
+                "role": "user",
+                "content": (
+                    f"Your previous output failed JSON validation with the following error:\n{error}\n\n"
+                    f"Please output ONLY corrected, valid JSON conforming exactly to the required schema."
+                ),
+            },
+        ]
+
+    def _validate_or_raise_repair_error(
+        self,
+        model: str,
+        schema: Type[T],
+        raw_output: str,
+        is_repaired: bool = False,
+    ) -> T:
+        cleaned = self._extract_json_text(raw_output)
+        try:
+            return schema.model_validate_json(cleaned)
+        except (ValidationError, json.JSONDecodeError) as err:
+            if is_repaired:
+                logger.error(f"Model '{model}' failed schema validation after self-repair attempt: {err}")
+                raise ValueError(
+                    f"Model '{model}' failed to produce valid {schema.__name__} JSON after repair: {err}"
+                )
+            raise
 
     def _execute_single_model_json(
         self,
@@ -215,17 +363,7 @@ class LLMProvider:
         Execute structured JSON generation on a single model with internal 1-turn repair retry.
         Returns: (parsed_schema_instance, total_attempts_used)
         """
-        schema_json = json.dumps(schema.model_json_schema(), indent=2)
-        json_instruction = (
-            f"\n\nYou MUST respond with ONLY valid JSON adhering to the following JSON Schema:\n"
-            f"{schema_json}\nDo not include introductory prose, explanations, or commentary."
-        )
-        combined_system = (system_prompt + json_instruction).strip()
-
-        messages = [
-            {"role": "system", "content": combined_system},
-            {"role": "user", "content": prompt},
-        ]
+        combined_system, messages = self._build_json_messages(prompt, schema, system_prompt)
 
         attempts_used = 1
         raw_output = self._call_completions_with_retry(
@@ -236,45 +374,97 @@ class LLMProvider:
         )
 
         try:
-            cleaned = self._extract_json_text(raw_output)
-            return schema.model_validate_json(cleaned), attempts_used
+            return self._validate_or_raise_repair_error(model, schema, raw_output), attempts_used
         except (ValidationError, json.JSONDecodeError) as err1:
             logger.warning(
                 f"Model '{model}' produced invalid JSON for schema {schema.__name__}: {err1}. "
                 f"Attempting 1 self-repair turn on '{model}'..."
             )
-
             attempts_used += 1
-            repair_messages = [
-                {"role": "system", "content": combined_system},
-                {"role": "user", "content": prompt},
-                {"role": "assistant", "content": raw_output},
-                {
-                    "role": "user",
-                    "content": (
-                        f"Your previous output failed JSON validation with the following error:\n{err1}\n\n"
-                        f"Please output ONLY corrected, valid JSON conforming exactly to the required schema."
-                    ),
-                },
-            ]
-
+            repair_messages = self._build_repair_messages(combined_system, prompt, raw_output, err1)
             repaired_output = self._call_completions_with_retry(
                 model=model,
                 messages=repair_messages,
                 temperature=temperature,
                 response_format={"type": "json_object"},
             )
+            return self._validate_or_raise_repair_error(model, schema, repaired_output, is_repaired=True), attempts_used
 
-            try:
-                cleaned_repaired = self._extract_json_text(repaired_output)
-                return schema.model_validate_json(cleaned_repaired), attempts_used
-            except (ValidationError, json.JSONDecodeError) as err2:
-                logger.error(
-                    f"Model '{model}' failed schema validation after self-repair attempt: {err2}"
-                )
-                raise ValueError(
-                    f"Model '{model}' failed to produce valid {schema.__name__} JSON after repair: {err2}"
-                )
+    def _stream_single_model_json(
+        self,
+        model: str,
+        prompt: str,
+        schema: Type[T],
+        system_prompt: str = "",
+        temperature: float = 0.0,
+        emit_raw_deltas: bool = True,
+    ) -> Iterator[Dict[str, Any]]:
+        """Stream token events from a single model and validate/repair its JSON output."""
+        combined_system, messages = self._build_json_messages(prompt, schema, system_prompt)
+        yield {
+            "event": "model_started",
+            "model": model,
+            "message": f"Connecting to {model}...",
+        }
+
+        attempts_used = 1
+        content_chunks: list[str] = []
+        notified_analyzing = False
+        for reasoning_delta, content_delta in self._stream_completions_with_retry(
+            model=model,
+            messages=messages,
+            temperature=temperature,
+            response_format={"type": "json_object"},
+        ):
+            # Discard raw reasoning_delta from user-facing output (do not stream/accumulate internal CoT)
+            if (reasoning_delta or content_delta) and not notified_analyzing:
+                notified_analyzing = True
+                yield {
+                    "event": "status",
+                    "stage": "generating_evaluation",
+                    "model": model,
+                    "message": f"Evaluating answer with {model}...",
+                }
+            if content_delta:
+                content_chunks.append(content_delta)
+                if emit_raw_deltas:
+                    yield {"event": "content_delta", "model": model, "delta": content_delta}
+
+        raw_output = "".join(content_chunks)
+        try:
+            parsed = self._validate_or_raise_repair_error(model, schema, raw_output)
+            yield {"event": "_model_result", "result": parsed, "attempts": attempts_used}
+            return
+        except (ValidationError, json.JSONDecodeError) as err1:
+            logger.warning(
+                f"Streamed model '{model}' produced invalid JSON for schema {schema.__name__}: {err1}. "
+                f"Attempting 1 self-repair turn on '{model}'..."
+            )
+            yield {
+                "event": "status",
+                "stage": "repairing_json",
+                "model": model,
+                "message": f"Validating structured response from {model}...",
+            }
+            attempts_used += 1
+            repair_messages = self._build_repair_messages(combined_system, prompt, raw_output, err1)
+            repaired_chunks: list[str] = []
+            for _reasoning_delta, content_delta in self._stream_completions_with_retry(
+                model=model,
+                messages=repair_messages,
+                temperature=temperature,
+                response_format={"type": "json_object"},
+            ):
+                if content_delta:
+                    repaired_chunks.append(content_delta)
+                    if emit_raw_deltas:
+                        yield {"event": "content_delta", "model": model, "delta": content_delta}
+
+            repaired_output = "".join(repaired_chunks)
+            parsed = self._validate_or_raise_repair_error(
+                model, schema, repaired_output, is_repaired=True
+            )
+            yield {"event": "_model_result", "result": parsed, "attempts": attempts_used}
 
     def generate_json(
         self,
@@ -323,6 +513,8 @@ class LLMProvider:
                 duration_seconds=duration,
                 status="success",
                 error_category=None,
+                fallback_enabled=self.fallback_enabled,
+                structured_output_mode=self._last_structured_mode,
             )
             logger.info(
                 f"LLM evaluation succeeded on primary model '{primary}' "
@@ -346,6 +538,8 @@ class LLMProvider:
                     duration_seconds=duration,
                     status="failed",
                     error_category=error_cat,
+                    fallback_enabled=self.fallback_enabled,
+                    structured_output_mode=self._last_structured_mode,
                 )
                 logger.error(
                     f"Primary model '{primary}' failed with fail-fast error ({error_cat}). "
@@ -353,23 +547,29 @@ class LLMProvider:
                 )
                 raise primary_error
 
-            # If no fallback is configured or fallback model is identical to primary, raise
-            if not fallback or fallback == primary:
+            # If fallback is explicitly disabled or no distinct fallback is configured, raise cleanly
+            if not self.fallback_enabled or not fallback or fallback == primary:
                 duration = round(time.time() - start_time, 3)
+                disabled_msg = (
+                    "Fallback disabled via LLM_FALLBACK_ENABLED=false"
+                    if not self.fallback_enabled
+                    else f"No distinct fallback model configured (fallback={fallback})"
+                )
                 self.last_metadata = LLMExecutionMetadata(
                     primary_model=primary,
                     fallback_model=fallback,
                     model_used=primary,
                     fallback_activated=False,
-                    fallback_reason=f"No distinct fallback model configured (fallback={fallback})",
+                    fallback_reason=disabled_msg,
                     attempts=1,
                     duration_seconds=duration,
                     status="failed",
                     error_category=error_cat,
+                    fallback_enabled=self.fallback_enabled,
+                    structured_output_mode=self._last_structured_mode,
                 )
                 logger.error(
-                    f"Primary model '{primary}' failed ({error_cat}: {primary_error}) "
-                    f"and no alternate fallback model is configured."
+                    f"Primary model '{primary}' failed ({error_cat}: {primary_error}); {disabled_msg}."
                 )
                 raise primary_error
 
@@ -399,6 +599,8 @@ class LLMProvider:
                     duration_seconds=duration,
                     status="fallback_success",
                     error_category=error_cat,
+                    fallback_enabled=self.fallback_enabled,
+                    structured_output_mode=self._last_structured_mode,
                 )
                 logger.info(
                     f"✅ Fallback model '{fallback}' successfully completed evaluation "
@@ -418,6 +620,8 @@ class LLMProvider:
                     duration_seconds=duration,
                     status="failed",
                     error_category=f"primary_{error_cat}_fallback_failed",
+                    fallback_enabled=self.fallback_enabled,
+                    structured_output_mode=self._last_structured_mode,
                 )
                 logger.error(
                     f"❌ Both primary model '{primary}' and fallback model '{fallback}' failed evaluation. "
@@ -449,6 +653,159 @@ class LLMProvider:
             temperature=temperature,
         )
         return result, self.last_metadata  # type: ignore
+
+    def stream_json_with_metadata(
+        self,
+        prompt: str,
+        schema: Type[T],
+        system_prompt: str = "",
+        model: Optional[str] = None,
+        fallback_model: Optional[str] = None,
+        temperature: float = 0.0,
+        emit_raw_deltas: bool = True,
+    ) -> Iterator[Dict[str, Any]]:
+        """
+        Stream structured JSON generation events and emit a final 'result' event
+        containing the validated Pydantic object and LLMExecutionMetadata.
+        """
+        if not prompt or not prompt.strip():
+            raise ValueError("Prompt cannot be empty.")
+
+        primary = model or settings.get_llm_model()
+        fallback = fallback_model or settings.get_llm_fallback_model()
+        start_time = time.time()
+
+        try:
+            final_result = None
+            attempts = 1
+            for ev in self._stream_single_model_json(
+                model=primary,
+                prompt=prompt,
+                schema=schema,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                emit_raw_deltas=emit_raw_deltas,
+            ):
+                if ev["event"] == "_model_result":
+                    final_result = ev["result"]
+                    attempts = ev["attempts"]
+                else:
+                    yield ev
+
+            duration = round(time.time() - start_time, 3)
+            self.last_metadata = LLMExecutionMetadata(
+                primary_model=primary,
+                fallback_model=fallback,
+                model_used=primary,
+                fallback_activated=False,
+                fallback_reason=None,
+                attempts=attempts,
+                duration_seconds=duration,
+                status="success",
+                error_category=None,
+                fallback_enabled=self.fallback_enabled,
+                structured_output_mode=self._last_structured_mode,
+            )
+            yield {"event": "result", "result": final_result, "metadata": self.last_metadata}
+            return
+
+        except Exception as primary_error:
+            is_eligible, error_cat = self._is_eligible_for_fallback(primary_error)
+            if not is_eligible or not self.fallback_enabled or not fallback or fallback == primary:
+                duration = round(time.time() - start_time, 3)
+                reason_note = (
+                    None
+                    if not is_eligible
+                    else (
+                        "Fallback disabled via LLM_FALLBACK_ENABLED=false"
+                        if not self.fallback_enabled
+                        else f"No distinct fallback model configured (fallback={fallback})"
+                    )
+                )
+                self.last_metadata = LLMExecutionMetadata(
+                    primary_model=primary,
+                    fallback_model=fallback,
+                    model_used=primary,
+                    fallback_activated=False,
+                    fallback_reason=reason_note,
+                    attempts=1,
+                    duration_seconds=duration,
+                    status="failed",
+                    error_category=error_cat,
+                    fallback_enabled=self.fallback_enabled,
+                    structured_output_mode=self._last_structured_mode,
+                )
+                logger.error(
+                    f"Primary model '{primary}' failed streamed evaluation ({error_cat}: {primary_error}). "
+                    f"{reason_note or 'Fail-fast abort.'}"
+                )
+                raise primary_error
+
+            fallback_reason = f"{error_cat}: {str(primary_error)}"
+            logger.warning(
+                f"⚠️ Primary model '{primary}' failed streamed evaluation ({fallback_reason}). "
+                f"Activating fallback model '{fallback}'..."
+            )
+            yield {
+                "event": "fallback",
+                "primary_model": primary,
+                "fallback_model": fallback,
+                "error_category": error_cat,
+                "message": f"Primary model '{primary}' unavailable ({error_cat}). Switching to fallback '{fallback}'...",
+            }
+
+            try:
+                fallback_result = None
+                fallback_attempts = 1
+                for ev in self._stream_single_model_json(
+                    model=fallback,
+                    prompt=prompt,
+                    schema=schema,
+                    system_prompt=system_prompt,
+                    temperature=temperature,
+                    emit_raw_deltas=emit_raw_deltas,
+                ):
+                    if ev["event"] == "_model_result":
+                        fallback_result = ev["result"]
+                        fallback_attempts = ev["attempts"]
+                    else:
+                        yield ev
+
+                duration = round(time.time() - start_time, 3)
+                self.last_metadata = LLMExecutionMetadata(
+                    primary_model=primary,
+                    fallback_model=fallback,
+                    model_used=fallback,
+                    fallback_activated=True,
+                    fallback_reason=fallback_reason,
+                    attempts=fallback_attempts + 1,
+                    duration_seconds=duration,
+                    status="fallback_success",
+                    error_category=error_cat,
+                    fallback_enabled=self.fallback_enabled,
+                    structured_output_mode=self._last_structured_mode,
+                )
+                yield {"event": "result", "result": fallback_result, "metadata": self.last_metadata}
+
+            except Exception as fallback_error:
+                duration = round(time.time() - start_time, 3)
+                self.last_metadata = LLMExecutionMetadata(
+                    primary_model=primary,
+                    fallback_model=fallback,
+                    model_used=fallback,
+                    fallback_activated=True,
+                    fallback_reason=fallback_reason,
+                    attempts=2,
+                    duration_seconds=duration,
+                    status="failed",
+                    error_category=f"primary_{error_cat}_fallback_failed",
+                    fallback_enabled=self.fallback_enabled,
+                    structured_output_mode=self._last_structured_mode,
+                )
+                raise RuntimeError(
+                    f"Evaluation failed across both primary and fallback models. "
+                    f"Primary ('{primary}'): {primary_error} | Fallback ('{fallback}'): {fallback_error}"
+                ) from fallback_error
 
     def generate_text(
         self,
@@ -495,7 +852,7 @@ class LLMProvider:
 
         except Exception as primary_error:
             is_eligible, error_cat = self._is_eligible_for_fallback(primary_error)
-            if not is_eligible or not fallback or fallback == primary:
+            if not is_eligible or not self.fallback_enabled or not fallback or fallback == primary:
                 raise primary_error
 
             # Execute fallback

@@ -492,3 +492,125 @@ def test_vector_store_crud_and_filters(tmp_path):
         where={"basket_id": 10},
     )
     assert len(all_docs) == 0
+
+
+def _make_stream_chunk(content=None, reasoning=None):
+    delta = MagicMock()
+    delta.content = content
+    delta.reasoning = reasoning
+    delta.reasoning_content = None
+    delta.model_extra = {}
+    return MagicMock(choices=[MagicMock(delta=delta)])
+
+
+def test_llm_stream_json_primary_success():
+    """Streaming discards raw reasoning_delta from user output and streams content_delta + result."""
+    provider = LLMProvider(api_key="mock_key", max_retries=1, base_delay=0.01)
+    chunks = [
+        _make_stream_chunk(reasoning="Checking rubric internally... "),
+        _make_stream_chunk(content='{"marks": 4.5, '),
+        _make_stream_chunk(content='"feedback": "Well structured."}'),
+    ]
+
+    with patch.object(provider.client.chat.completions, "create", return_value=iter(chunks)) as mock_create:
+        events = list(
+            provider.stream_json_with_metadata(
+                prompt="Grade Q1",
+                schema=DummyRubric,
+                model="primary-model-v1",
+                fallback_model="fallback-model-v2",
+            )
+        )
+
+    types = [e["event"] for e in events]
+    assert "model_started" in types
+    assert "reasoning_delta" not in types  # Internal CoT must not be streamed to user
+    assert "content_delta" in types
+    assert types[-1] == "result"
+    assert mock_create.call_args[1]["extra_body"] == {"reasoning": {"enabled": False}}
+    final = events[-1]
+    assert final["result"].marks == 4.5
+    assert final["metadata"].status == "success"
+    assert final["metadata"].model_used == "primary-model-v1"
+
+
+def test_llm_stream_json_fallback_on_429():
+    """Streaming switches to fallback model on 429 and streams fallback tokens cleanly."""
+    provider = LLMProvider(api_key="mock_key", max_retries=1, base_delay=0.01)
+    rate_err = RateLimitError(message="429 shared pool busy", response=MagicMock(status_code=429), body=None)
+    fallback_chunks = [
+        _make_stream_chunk(reasoning="Fallback reasoning..."),
+        _make_stream_chunk(content='{"marks": 3.0, "feedback": "Fallback graded."}'),
+    ]
+
+    with patch.object(
+        provider.client.chat.completions,
+        "create",
+        side_effect=[rate_err, iter(fallback_chunks)],
+    ):
+        events = list(
+            provider.stream_json_with_metadata(
+                prompt="Grade Q2",
+                schema=DummyRubric,
+                model="primary-model-v1",
+                fallback_model="fallback-model-v2",
+            )
+        )
+
+    types = [e["event"] for e in events]
+    assert "fallback" in types
+    final = events[-1]
+    assert final["event"] == "result"
+    assert final["result"].marks == 3.0
+    assert final["metadata"].fallback_activated is True
+    assert final["metadata"].model_used == "fallback-model-v2"
+
+
+def test_nemotron_primary_and_gemma_fallback_configured():
+    """Verify .env configures NVIDIA Nemotron as primary and Google Gemma as fallback."""
+    assert settings.get_llm_model() == "nvidia/nemotron-3.5-lightning:free"
+    assert settings.get_llm_fallback_model() == "google/gemma-4-31b-it:free"
+    assert settings.get_chat_model() == "nvidia/nemotron-3.5-lightning:free"
+
+
+def test_llm_stream_json_fail_fast_on_401():
+    """Streaming aborts immediately on 401 auth errors without calling fallback."""
+    provider = LLMProvider(api_key="mock_key", max_retries=2, base_delay=0.01)
+    auth_err = AuthenticationError(message="Invalid key", response=MagicMock(status_code=401), body=None)
+
+    with patch.object(provider.client.chat.completions, "create", side_effect=auth_err) as mock_call:
+        with pytest.raises(AuthenticationError, match="Invalid key"):
+            list(
+                provider.stream_json_with_metadata(
+                    prompt="Grade Q3",
+                    schema=DummyRubric,
+                    model="primary-model-v1",
+                    fallback_model="fallback-model-v2",
+                )
+            )
+    assert mock_call.call_count == 1
+    assert provider.last_metadata.error_category == "authentication_error"
+    assert provider.last_metadata.fallback_activated is False
+
+
+def test_llm_stream_json_hides_raw_deltas_when_disabled():
+    """When emit_raw_deltas=False, streaming emits status without raw JSON content_delta fragments."""
+    provider = LLMProvider(api_key="mock_key", max_retries=1, base_delay=0.01)
+    chunks = [
+        _make_stream_chunk(content='{"marks": 4.0, "feedback": "Concise."}'),
+    ]
+    with patch.object(provider.client.chat.completions, "create", return_value=iter(chunks)):
+        events = list(
+            provider.stream_json_with_metadata(
+                prompt="Grade Q4",
+                schema=DummyRubric,
+                model="nvidia/nemotron-3.5-lightning:free",
+                fallback_model="google/gemma-4-31b-it:free",
+                emit_raw_deltas=False,
+            )
+        )
+    types = [e["event"] for e in events]
+    assert "content_delta" not in types
+    assert "status" in types
+    assert types[-1] == "result"
+    assert events[-1]["result"].marks == 4.0

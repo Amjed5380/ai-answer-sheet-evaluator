@@ -20,47 +20,64 @@ STRICT RULES:
 ADDITIONAL_EXTRACTION_GUIDELINES = """
 TASK GUIDELINES FOR DIGITIZATION & ORDERED CONTENT BLOCKS:
 
+Keep JSON concise and factual. Do NOT emit reasoning commentary or duplicate identical content across redundant summary fields (leave `table_headers`, `table_rows`, `exact_labels_written`, and `detailed_description` empty whenever `structured_table` or `structured_diagram` is populated—downstream assembly computes them deterministically).
+
 1. SEQUENTIAL CONTENT BLOCKS & PRECISE READING ORDER:
-- Every answer in `answers` must contain an ordered list of `content_blocks`.
-- Maintain the EXACT chronological, top-to-bottom reading sequence in which text and visuals appear on the page.
-- IF A STUDENT WRITES TEXT, DRAWS A FIGURE, AND WRITES MORE TEXT BELOW IT:
-  - Block 1 (`type: "text"`): The text written before/above the figure.
-  - Block 2 (`type: "visual"`): The figure with `visual_type`, `exact_labels_written`, and `detailed_description`.
-  - Block 3 (`type: "text"`): The text written after/below the figure.
-- NEVER append or bunch all visual figures at the bottom or top of the answer. Visuals must be positioned exactly where they occur in the flow of the student's writing.
-- If an answer has multiple figures interspersed with text, produce alternating text and visual blocks matching their physical placement.
+- Every answer in `answers` must contain an ordered list of `content_blocks` matching exact top-to-bottom physical placement on the page.
+- Never bunch visuals at the top or bottom—interleave `text` and `visual` blocks in exact reading order.
 
 2. STRICT VERBATIM TRANSCRIPTION & INCOMPLETE ANSWERS:
-- Copy the student's writing word-for-word, character-for-character.
-- PRESERVE ALL ERRORS: spelling mistakes, grammatical flaws, repeated words (e.g., "in the the array"), unfinished words, and incorrect factual statements.
-- INCOMPLETE ANSWERS & FRAGMENTS: If an answer stops abruptly mid-sentence, mid-equation, or ends with an incomplete expression (e.g. running out of time or space), transcribe exactly where it stops. NEVER complete sentences, never fill in missing words, and never infer the student's intent.
-- If a question response is blank or empty, provide an empty list of content blocks or a single empty text block.
+- Transcribe word-for-word, character-for-character preserving spelling mistakes, grammar flaws, repeated words, abbreviations, numbers, equations, and abrupt incomplete fragments.
+- Never paraphrase, summarize, correct mistakes, or complete unfinished answers from textbook knowledge.
+- Blank questions get an empty `content_blocks` list.
 
 3. UNCERTAINTY & CROSSED-OUT TEXT:
-- Readable crossed-out text must be enclosed inside `[struck: ...]` (e.g., `[struck: invalid assumption]`).
-- Genuinely unreadable handwriting must be marked as `[illegible]`. Do NOT guess or hallucinate unreadable words. Always preserve any readable words immediately surrounding the illegible portion.
+- Enclose readable crossed-out text in `[struck: ...]`.
+- Mark genuinely unreadable handwriting as `[illegible]`, preserve surrounding readable words, and never guess or invent words.
 
 4. MATHEMATICAL NOTATION:
-- Transcribe mathematical formulas, symbols, and expressions in standard LaTeX (inline `$x^2 + y^2 = r^2$` or block `$$\\int f(x) dx$$`).
-- Preserve any algebraic or arithmetic errors made by the student without correcting them.
+- Transcribe formulas and symbols in standard LaTeX (`$...$` or `$$...$$`) preserving any student errors.
 
-5. OBJECTIVE VISUAL EXTRACTION:
-- For any visual element (diagram, circuit, flowchart, graph, table, sketch, block diagram):
-  - `type`: "visual"
-  - `visual_type`: specific visual classification (e.g. "flowchart", "circuit", "graph", "table", "block diagram", "binary tree", "sketch").
-  - `exact_labels_written`: list of EVERY exact label, variable, text, number, pin name, or unit written by the student in or adjacent to the visual.
-  - `detailed_description`: an objective, highly detailed description of visible shapes, arrows, arrow directions, lines, curves, axes, axis labels, intersection points, components, connections, table rows, and columns so an evaluator who cannot see the PDF can understand it completely. Do not grade the drawing.
+5. STRICT TABLE EXTRACTION (`visual_type: "table"`):
+- Populate `table_headers` with the exact column titles from the top row of the table (left-to-right). Do NOT put headers inside `table_rows[0]` with blank `table_headers`.
+- Populate `table_rows` with ONE entry per distinct horizontal table row / comparison point top-to-bottom.
+- Look VERY CAREFULLY at faint horizontal pen/pencil divider lines and independent phrases (even near the bottom of the table):
+  - Keep wrapped continuation lines of the same single sentence inside the same cell (with `\n`).
+  - Start a NEW `table_rows` entry whenever columns begin a separate independent statement, clause, or comparison point below a horizontal divider or visual break—NEVER merge two distinct comparison points into one row.
+- Preserve empty cells as `""`, keep spelling mistakes and line breaks verbatim, and NEVER move content across columns even if placed under the wrong header.
+- Set `detailed_description` to a concise summary of column/row counts and key layout without repeating all cell text.
 
-6. QUESTION DETECTION & MULTI-PAGE CONTINUITY:
-- Detect question identifiers as written (e.g., '1', '2(a)', '2 (b)', 'Q3', '3.', 'a)', 'i)', 'ii)').
-- Associate all content blocks with the correct question number.
-- Handle answers continuing across multiple pages: keep the chronological order of blocks intact and list all relevant page numbers in `page_numbers`.
+6. STRUCTURED DIAGRAM & FIGURE EXTRACTION (`visual_type: "block_diagram"`, `"flowchart"`, `"circuit"`, `"uml_diagram"`, `"graph"`, etc., populate `structured_diagram`):
+- Provide a concise factual `visual_description` covering:
+  (A) apparent subject (do not invent type if unclear),
+  (B) all visible components with exact student-written labels (preserve typos such as misspelled terms),
+  (C) spatial placement and container nesting (above/below/side-by-side/enclosed inside outer box),
+  (D) explicit arrow & line relationships (start box, end box, `one_way` vs `bidirectional` vs `undirected`, orientation, whether it hits box/boundary/another arrow—never collapse into "components are interconnected"),
+  (E) ALL student mistakes (wrong arrows, misplaced boxes, misspelled labels, missing components) WITHOUT correcting them.
+- Populate `components` (`id`: `'component_1'`, ..., exact `label`, `position`, `container_id` if nested inside another box), `connections` (`source`, `target`, `direction`: `'one_way'|'bidirectional'|'undirected'`, `orientation`: `'vertical'|'horizontal'|'diagonal'`, `label`, `uncertain`), `labels`, and `uncertain_elements`.
 
-7. METADATA & ZERO EVALUATION:
-- Extract student name and roll/registration number if written on the cover/top of the answer sheet; otherwise null.
-- Record `total_pages_processed`.
-- ABSOLUTELY NO EVALUATION: Do NOT grade, assign marks, judge correctness, or comment on whether answers are correct or incorrect.
+7. QUESTION DETECTION & METADATA:
+- Preserve exact question labels (`'1'`, `'2(a)'`, `'Q3'`), handle multi-page answers with ordered `page_numbers`, extract cover `student_metadata` if written (else `null`), record `total_pages_processed`, and NEVER evaluate or grade answers.
 """
+
+TARGETED_TABLE_REEXTRACT_PROMPT = """Transcribe ONLY the table on page {page_number} for Question {question_number} verbatim.
+Previous validation flagged these issues: {issues}.
+
+Rules:
+1. Put the column titles from the top row in `headers` (left-to-right). Do NOT leave `headers` empty when column titles exist.
+2. Put EVERY distinct horizontal table row / comparison point into its own separate entry in `rows` top-to-bottom.
+3. Inspect EVERY faint horizontal pen or pencil divider line carefully, especially near the bottom of the table:
+   - Keep wrapped continuation lines of the same single sentence inside the same cell.
+   - Start a NEW entry in `rows` whenever columns begin a separate independent statement, clause, or comparison point below a horizontal divider or spacing break. Never merge two distinct comparison points into one row.
+4. Keep student wording, capitalization, spelling mistakes, empty cells (`""`), and column placement verbatim without correcting or moving points between columns."""
+
+TARGETED_DIAGRAM_REEXTRACT_PROMPT = """You are re-extracting a SINGLE handwritten diagram on page {page_number} for Question {question_number}.
+Previous validation flagged these issues: {issues}.
+
+Inspect the attached high-resolution page image carefully and return ONLY the corrected StructuredDiagram JSON:
+1. List every drawn box/component in `components` (`id`: 'component_1', ..., exact student-written `label`, `position`, and `container_id` if enclosed inside an outer box).
+2. Trace EVERY visible arrow and connector line into `connections` with exact `source`, `target` component IDs, exact `direction` ('one_way', 'bidirectional', or 'undirected'), and `orientation` ('vertical', 'horizontal', 'diagonal').
+3. Summarize subject, containment, connections, and any student mistakes faithfully in `visual_description` without correcting errors using textbook knowledge."""
 
 def get_system_instruction() -> str:
     """Returns the verbatim system instruction required by Phase 1 specification."""

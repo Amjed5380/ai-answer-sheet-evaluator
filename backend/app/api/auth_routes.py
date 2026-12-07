@@ -1,7 +1,8 @@
+from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_current_user
+from app.api.dependencies import get_current_user, require_teacher
 from app.database import get_db
 from app.models import User
 from app.schemas import TokenResponse, UserLoginRequest, UserRegisterRequest, UserResponse
@@ -71,3 +72,18 @@ def login_user(payload: UserLoginRequest, db: Session = Depends(get_db)):
 def get_me(current_user: User = Depends(get_current_user)):
     """Return the currently authenticated user's profile."""
     return UserResponse.model_validate(current_user)
+
+
+@router.get("/students", response_model=List[UserResponse])
+def list_registered_students(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_teacher),
+):
+    """Teacher-only endpoint listing registered student accounts for assigning answer sheets."""
+    students = (
+        db.query(User)
+        .filter(User.role == "student")
+        .order_by(User.name.asc())
+        .all()
+    )
+    return [UserResponse.model_validate(s) for s in students]
