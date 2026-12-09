@@ -19,6 +19,9 @@ import QuestionCard from '../components/QuestionCard';
 import {
   fetchSheetPdfBlobUrl,
   getSheetDetail,
+  overrideEvaluation,
+  publishSheet,
+  unpublishSheet,
 } from '../services/api';
 import { useEvaluationStore } from '../services/evaluationStore';
 
@@ -61,6 +64,12 @@ export default function SheetResultView({ sheetId, onBack }) {
   const [pdfBlobUrl, setPdfBlobUrl] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [publishing, setPublishing] = useState(false);
+  const [editingEvalId, setEditingEvalId] = useState(null);
+  const [overrideMarks, setOverrideMarks] = useState('');
+  const [overrideReason, setOverrideReason] = useState('');
+  const [overrideFeedback, setOverrideFeedback] = useState('');
+  const [savingOverride, setSavingOverride] = useState(false);
 
   const { jobs, startEvaluation } = useEvaluationStore();
   const activeJob = jobs[sheetId];
@@ -119,6 +128,50 @@ export default function SheetResultView({ sheetId, onBack }) {
       if (updated) setSheet(updated);
     } catch (err) {
       setError(err.message || 'Evaluation failed.');
+    }
+  };
+
+  const handleTogglePublish = async () => {
+    if (!sheet || publishing) return;
+    setPublishing(true);
+    setError('');
+    try {
+      const updated = sheet.is_published
+        ? await unpublishSheet(sheet.id)
+        : await publishSheet(sheet.id);
+      setSheet(updated);
+    } catch (err) {
+      setError(err.message || 'Failed to update publication status.');
+    } finally {
+      setPublishing(false);
+    }
+  };
+
+  const handleOpenOverride = (ev) => {
+    const eff = ev.effective_awarded_marks ?? ev.awarded_marks;
+    setEditingEvalId(ev.id);
+    setOverrideMarks(String(eff));
+    setOverrideReason(ev.latest_override?.reason || '');
+    setOverrideFeedback(ev.latest_override?.teacher_feedback || '');
+  };
+
+  const handleSaveOverride = async (e, ev) => {
+    e.preventDefault();
+    setSavingOverride(true);
+    setError('');
+    try {
+      await overrideEvaluation(ev.id, {
+        overriddenMarks: Number(overrideMarks),
+        reason: overrideReason,
+        teacherFeedback: overrideFeedback,
+      });
+      const refreshed = await getSheetDetail(sheetId);
+      setSheet(refreshed);
+      setEditingEvalId(null);
+    } catch (err) {
+      setError(err.message || 'Failed to save override.');
+    } finally {
+      setSavingOverride(false);
     }
   };
 
@@ -232,8 +285,24 @@ export default function SheetResultView({ sheetId, onBack }) {
               ) : (
                 <RefreshCw className="h-4 w-4" />
               )}
-              {reEvaluating ? 'Evaluating...' : sheet.status === 'evaluated' ? 'Re-evaluate' : 'Evaluate'}
+              {reEvaluating ? 'Evaluating...' : sheet.status === 'evaluated' || sheet.status === 'reviewed' ? 'Re-evaluate' : 'Evaluate'}
             </button>
+
+            {(sheet.status === 'evaluated' || sheet.status === 'reviewed') && (
+              <button
+                type="button"
+                disabled={publishing || reEvaluating}
+                onClick={handleTogglePublish}
+                className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition disabled:opacity-60 ${
+                  sheet.is_published
+                    ? 'border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                    : 'bg-[#800020] text-white hover:bg-[#66001a]'
+                }`}
+              >
+                {publishing && <Loader2 className="h-4 w-4 animate-spin" />}
+                {sheet.is_published ? 'Released to Student (Unpublish)' : 'Release Results'}
+              </button>
+            )}
           </div>
         </div>
 
@@ -477,16 +546,23 @@ export default function SheetResultView({ sheetId, onBack }) {
                 const incorrectPts = evidence.incorrect_points || [];
                 const deductions = evidence.deduction_reasons || evidence.areas_to_improve || [];
                 const audit = evidence.model_audit || {};
+                const effectiveAwarded = ev.effective_awarded_marks ?? ev.awarded_marks;
                 const evalStatus =
-                  evidence.evaluation_status ||
-                  (ev.awarded_marks >= ev.max_marks && ev.max_marks > 0
-                    ? 'Full Marks'
-                    : ev.awarded_marks > 0
-                    ? 'Partial Marks'
-                    : 'Zero Marks');
+                  ev.is_overridden
+                    ? (ev.max_marks > 0 && effectiveAwarded >= ev.max_marks
+                        ? 'Full Marks'
+                        : effectiveAwarded > 0
+                        ? 'Partial Marks'
+                        : 'Zero Marks')
+                    : evidence.evaluation_status ||
+                      (effectiveAwarded >= ev.max_marks && ev.max_marks > 0
+                        ? 'Full Marks'
+                        : effectiveAwarded > 0
+                        ? 'Partial Marks'
+                        : 'Zero Marks');
                 const isFullMarks = evalStatus === 'Full Marks';
                 const qLabel = `${ev.question_number}${ev.sub_question ? `(${ev.sub_question})` : ''}`;
-                const badgeCls = getScoreBadgeClasses(ev.awarded_marks, ev.max_marks);
+                const badgeCls = getScoreBadgeClasses(effectiveAwarded, ev.max_marks);
                 const statusPillCls = getStatusPillClasses(evalStatus);
 
                 return (
@@ -503,16 +579,90 @@ export default function SheetResultView({ sheetId, onBack }) {
                           {isFullMarks && <CheckCircle2 className="h-3 w-3" />}
                           {evalStatus}
                         </span>
+                        {ev.is_overridden && (
+                          <span className="rounded-full bg-blue-50 px-2 py-0.5 text-[10px] font-semibold text-blue-700">
+                            Overridden (AI: {ev.awarded_marks})
+                          </span>
+                        )}
                         {evidence.marking_scheme_matched && (
                           <span className="rounded-full bg-slate-200/70 px-2 py-0.5 text-[10px] font-semibold text-slate-700">
                             Official Rubric Matched
                           </span>
                         )}
                       </div>
-                      <span className={`rounded-full px-3 py-1 text-xs font-bold ${badgeCls}`}>
-                        {ev.awarded_marks} / {ev.max_marks} Marks
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            editingEvalId === ev.id ? setEditingEvalId(null) : handleOpenOverride(ev)
+                          }
+                          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                        >
+                          {editingEvalId === ev.id ? 'Cancel' : 'Override Marks'}
+                        </button>
+                        <span className={`rounded-full px-3 py-1 text-xs font-bold ${badgeCls}`}>
+                          {effectiveAwarded} / {ev.max_marks} Marks
+                        </span>
+                      </div>
                     </div>
+
+                    {editingEvalId === ev.id && (
+                      <form
+                        onSubmit={(e) => handleSaveOverride(e, ev)}
+                        className="mt-3 space-y-2 rounded-lg border border-blue-200 bg-blue-50/60 p-3 text-xs"
+                      >
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <div>
+                            <label className="mb-1 block font-semibold text-slate-700">
+                              Approved Marks (0 – {ev.max_marks})
+                            </label>
+                            <input
+                              type="number"
+                              step="0.25"
+                              min="0"
+                              max={ev.max_marks}
+                              required
+                              value={overrideMarks}
+                              onChange={(e) => setOverrideMarks(e.target.value)}
+                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5"
+                            />
+                          </div>
+                          <div>
+                            <label className="mb-1 block font-semibold text-slate-700">
+                              Reason for Override
+                            </label>
+                            <input
+                              type="text"
+                              value={overrideReason}
+                              onChange={(e) => setOverrideReason(e.target.value)}
+                              placeholder="e.g., Correct formula derivation"
+                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="mb-1 block font-semibold text-slate-700">
+                            Teacher Feedback (shown to student)
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={overrideFeedback}
+                            onChange={(e) => setOverrideFeedback(e.target.value)}
+                            placeholder="Optional updated feedback for student..."
+                            className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5"
+                          />
+                        </div>
+                        <div className="flex justify-end">
+                          <button
+                            type="submit"
+                            disabled={savingOverride}
+                            className="rounded-lg bg-[#800020] px-3 py-1.5 font-semibold text-white hover:bg-[#66001a] disabled:opacity-60"
+                          >
+                            {savingOverride ? 'Saving...' : 'Save Override'}
+                          </button>
+                        </div>
+                      </form>
+                    )}
 
                     {/* Concise Teacher-Friendly Feedback (shown only when marks are deducted) */}
                     {!isFullMarks && (missingPts.length > 0 || incorrectPts.length > 0 || deductions.length > 0 || ev.feedback) && (

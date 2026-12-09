@@ -20,6 +20,19 @@ export default function Navbar({ user, activeMode, onSwitchMode, onLogout }) {
         </div>
 
         <div className="flex items-center gap-2 sm:gap-3">
+          {user && user.role === 'student' && (
+            <nav className="flex items-center rounded-lg border border-slate-200 bg-slate-50 p-1">
+              <button
+                type="button"
+                onClick={() => onSwitchMode('portal')}
+                className="flex items-center gap-1.5 rounded-md bg-white px-3 py-1.5 text-xs font-medium text-[#800020] shadow-sm"
+              >
+                <LayoutDashboard className="h-3.5 w-3.5" />
+                Student Dashboard
+              </button>
+            </nav>
+          )}
+
           {user && user.role === 'teacher' && (
             <nav className="flex items-center rounded-lg border border-slate-200 bg-slate-50 p-1">
               <button

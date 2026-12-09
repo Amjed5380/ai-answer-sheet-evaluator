@@ -94,4 +94,39 @@ def init_db():
     logger.info(f"Connecting to PostgreSQL database: {safe_db_url}...")
 
     Base.metadata.create_all(bind=engine)
+    _apply_safe_migrations(engine)
     logger.info("PostgreSQL database tables verified and initialized successfully.")
+
+
+def _apply_safe_migrations(target_engine) -> None:
+    """
+    Non-destructive idempotent schema migrations for existing PostgreSQL tables.
+    Preserves all existing records and ensures newly added columns exist.
+    """
+    inspector = sa.inspect(target_engine)
+    existing_tables = set(inspector.get_table_names())
+
+    migrations: list[str] = []
+    if "answer_sheets" in existing_tables:
+        sheet_cols = {col["name"] for col in inspector.get_columns("answer_sheets")}
+        if "is_published" not in sheet_cols:
+            migrations.append(
+                "ALTER TABLE answer_sheets ADD COLUMN IF NOT EXISTS is_published BOOLEAN NOT NULL DEFAULT FALSE"
+            )
+        if "published_at" not in sheet_cols:
+            migrations.append(
+                "ALTER TABLE answer_sheets ADD COLUMN IF NOT EXISTS published_at TIMESTAMPTZ NULL"
+            )
+
+    if "teacher_overrides" in existing_tables:
+        override_cols = {col["name"] for col in inspector.get_columns("teacher_overrides")}
+        if "teacher_feedback" not in override_cols:
+            migrations.append(
+                "ALTER TABLE teacher_overrides ADD COLUMN IF NOT EXISTS teacher_feedback TEXT NULL"
+            )
+
+    if migrations:
+        with target_engine.begin() as conn:
+            for stmt in migrations:
+                conn.execute(sa.text(stmt))
+                logger.info(f"Applied safe DB migration: {stmt}")

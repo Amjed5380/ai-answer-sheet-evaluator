@@ -1,4 +1,5 @@
 from sqlalchemy import (
+    Boolean,
     Column,
     Integer,
     String,
@@ -8,6 +9,7 @@ from sqlalchemy import (
     ForeignKey,
     func,
 )
+import sqlalchemy as sa
 from sqlalchemy.orm import relationship
 from app.database import Base, JSONType
 
@@ -71,6 +73,8 @@ class AnswerSheet(Base):
     pdf_path = Column(String(512), nullable=False)
     extracted_data = Column(JSONType, nullable=True)  # Full ExtractionResult JSON
     status = Column(String(50), nullable=False, default="uploaded")  # "uploaded", "extracted", "evaluated", "reviewed"
+    is_published = Column(Boolean, nullable=False, default=False, server_default=sa.false())
+    published_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     # Relationships
@@ -109,6 +113,7 @@ class TeacherOverride(Base):
     original_marks = Column(Float, nullable=False)
     overridden_marks = Column(Float, nullable=False)
     reason = Column(Text, nullable=True)
+    teacher_feedback = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     # Relationships

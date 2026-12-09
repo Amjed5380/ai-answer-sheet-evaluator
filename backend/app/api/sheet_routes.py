@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import json
 from typing import List, Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
@@ -7,14 +8,18 @@ from sqlalchemy.orm import Session
 from app.api.basket_routes import _get_owned_basket
 from app.api.dependencies import require_teacher
 from app.database import get_db
-from app.models import AnswerSheet, Basket, User
+from app.models import AnswerSheet, Basket, Evaluation, TeacherOverride, User
 from app.schemas import (
     AnswerSheetDetailResponse,
     AnswerSheetSummaryResponse,
+    AssignStudentRequest,
     EvaluationItemResponse,
+    TeacherOverrideRequest,
+    TeacherOverrideSummary,
 )
 from app.services.evaluation_service import EvaluationService
 from app.services.pdf_service import PDFValidationError
+from app.services.student_service import compute_sheet_totals, resolve_effective_evaluation
 from app.utils.logging_config import logger
 from app.utils.retry import GeminiExtractionError
 
@@ -41,18 +46,9 @@ def _get_owned_sheet(db: Session, sheet_id: int, teacher: User) -> AnswerSheet:
 
 def _to_sheet_summary(sheet: AnswerSheet) -> AnswerSheetSummaryResponse:
     evals = sheet.evaluations or []
-    total_awarded = round(sum(float(e.awarded_marks) for e in evals), 2)
-    total_max = round(sum(float(e.max_marks) for e in evals), 2)
-
-    official_total: Optional[float] = None
-    rubric_warnings: List[str] = []
-    for e in evals:
-        rv = (e.evidence or {}).get("rubric_verification") or {}
-        if rv.get("official_exam_total_marks") and official_total is None:
-            official_total = float(rv["official_exam_total_marks"])
-        warn = rv.get("discrepancy_warning")
-        if warn and warn not in rubric_warnings:
-            rubric_warnings.append(warn)
+    total_awarded, total_max, official_total, rubric_warnings, has_overrides = compute_sheet_totals(
+        evals
+    )
 
     return AnswerSheetSummaryResponse(
         id=sheet.id,
@@ -62,6 +58,9 @@ def _to_sheet_summary(sheet: AnswerSheet) -> AnswerSheetSummaryResponse:
         roll_number=sheet.roll_number,
         pdf_path=sheet.pdf_path,
         status=sheet.status,
+        is_published=bool(getattr(sheet, "is_published", False)),
+        published_at=getattr(sheet, "published_at", None),
+        has_teacher_overrides=has_overrides,
         created_at=sheet.created_at,
         total_awarded_marks=total_awarded,
         total_max_marks=total_max,
@@ -71,9 +70,30 @@ def _to_sheet_summary(sheet: AnswerSheet) -> AnswerSheetSummaryResponse:
     )
 
 
+def _to_eval_item(ev: Evaluation) -> EvaluationItemResponse:
+    resolved = resolve_effective_evaluation(ev)
+    latest = resolved["latest_override"]
+    return EvaluationItemResponse(
+        id=ev.id,
+        answer_sheet_id=ev.answer_sheet_id,
+        question_number=ev.question_number,
+        sub_question=ev.sub_question,
+        max_marks=ev.max_marks,
+        awarded_marks=ev.awarded_marks,
+        effective_awarded_marks=resolved["effective_marks"],
+        is_overridden=resolved["is_overridden"],
+        latest_override=TeacherOverrideSummary.model_validate(latest) if latest else None,
+        step_breakdown=ev.step_breakdown,
+        feedback=ev.feedback,
+        evidence=ev.evidence,
+        confidence=ev.confidence,
+        created_at=ev.created_at,
+    )
+
+
 def _to_sheet_detail(sheet: AnswerSheet) -> AnswerSheetDetailResponse:
     summary = _to_sheet_summary(sheet)
-    eval_items = [EvaluationItemResponse.model_validate(e) for e in (sheet.evaluations or [])]
+    eval_items = [_to_eval_item(e) for e in (sheet.evaluations or [])]
     return AnswerSheetDetailResponse(
         **summary.model_dump(),
         extracted_data=sheet.extracted_data,
@@ -297,6 +317,141 @@ def evaluate_sheet_stream(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@router.post("/sheets/{sheet_id}/publish", response_model=AnswerSheetDetailResponse)
+def publish_sheet_results(
+    sheet_id: int,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_teacher),
+):
+    """Explicitly release evaluated answer sheet results so the assigned student can view them."""
+    sheet = _get_owned_sheet(db, sheet_id, teacher)
+    evals = list(sheet.evaluations or [])
+    if sheet.status not in ("evaluated", "reviewed") or len(evals) == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only evaluated answer sheets with question evaluations can be released to students.",
+        )
+    if sheet.student_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please assign a registered student account to this answer sheet before releasing results.",
+        )
+    sheet.is_published = True
+    sheet.published_at = datetime.now(timezone.utc)
+    if sheet.status == "evaluated":
+        sheet.status = "reviewed"
+    db.commit()
+    db.refresh(sheet)
+    logger.info(f"Teacher {teacher.id} released results for sheet_id={sheet_id} to student_id={sheet.student_id}.")
+    return _to_sheet_detail(sheet)
+
+
+@router.post("/sheets/{sheet_id}/unpublish", response_model=AnswerSheetDetailResponse)
+def unpublish_sheet_results(
+    sheet_id: int,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_teacher),
+):
+    """Withdraw student access to an answer sheet's results."""
+    sheet = _get_owned_sheet(db, sheet_id, teacher)
+    sheet.is_published = False
+    sheet.published_at = None
+    db.commit()
+    db.refresh(sheet)
+    logger.info(f"Teacher {teacher.id} unpublished results for sheet_id={sheet_id}.")
+    return _to_sheet_detail(sheet)
+
+
+@router.patch("/sheets/{sheet_id}/assign-student", response_model=AnswerSheetSummaryResponse)
+def assign_student_to_sheet(
+    sheet_id: int,
+    payload: AssignStudentRequest,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_teacher),
+):
+    """Link or update the registered student account associated with an answer sheet."""
+    sheet = _get_owned_sheet(db, sheet_id, teacher)
+    resolved_student: Optional[User] = None
+    if payload.student_id is not None:
+        resolved_student = (
+            db.query(User).filter(User.id == payload.student_id, User.role == "student").first()
+        )
+        if resolved_student is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Student account {payload.student_id} not found.",
+            )
+    elif payload.student_email and payload.student_email.strip():
+        norm_email = payload.student_email.strip().lower()
+        resolved_student = (
+            db.query(User).filter(User.email == norm_email, User.role == "student").first()
+        )
+        if resolved_student is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No registered student account found with email '{norm_email}'.",
+            )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide student_id or student_email.",
+        )
+
+    sheet.student_id = resolved_student.id
+    if not sheet.student_name:
+        sheet.student_name = resolved_student.name
+    db.commit()
+    db.refresh(sheet)
+    logger.info(f"Teacher {teacher.id} assigned sheet_id={sheet_id} to student_id={resolved_student.id}.")
+    return _to_sheet_summary(sheet)
+
+
+@router.post("/evaluations/{evaluation_id}/override", response_model=EvaluationItemResponse)
+def override_question_evaluation(
+    evaluation_id: int,
+    payload: TeacherOverrideRequest,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_teacher),
+):
+    """
+    Record a teacher mark override and optional feedback for a question evaluation.
+    Preserves the original AI evaluation record and full TeacherOverride history.
+    """
+    ev = db.query(Evaluation).filter(Evaluation.id == evaluation_id).first()
+    if ev is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Evaluation {evaluation_id} not found.",
+        )
+    sheet = _get_owned_sheet(db, ev.answer_sheet_id, teacher)
+
+    if payload.overridden_marks > float(ev.max_marks):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Overridden marks ({payload.overridden_marks}) cannot exceed max marks ({ev.max_marks}).",
+        )
+
+    override = TeacherOverride(
+        evaluation_id=ev.id,
+        teacher_id=teacher.id,
+        original_marks=float(ev.awarded_marks),
+        overridden_marks=round(float(payload.overridden_marks), 2),
+        reason=(payload.reason or "").strip() or None,
+        teacher_feedback=(payload.teacher_feedback or "").strip() or None,
+    )
+    db.add(override)
+    sheet.status = "reviewed"
+    db.commit()
+    db.refresh(ev)
+    if getattr(ev, "overrides", None) is not None and override not in ev.overrides:
+        ev.overrides.append(override)
+    logger.info(
+        f"Teacher {teacher.id} overrode evaluation_id={ev.id} "
+        f"({ev.awarded_marks} -> {override.overridden_marks}/{ev.max_marks})."
+    )
+    return _to_eval_item(ev)
 
 
 @router.delete("/sheets/{sheet_id}")

@@ -252,3 +252,78 @@ export async function evaluateSheetStream(
 export async function deleteSheet(sheetId) {
   return apiRequest(`/api/sheets/${sheetId}`, { method: 'DELETE' });
 }
+
+export async function publishSheet(sheetId) {
+  return apiRequest(`/api/sheets/${sheetId}/publish`, { method: 'POST' });
+}
+
+export async function unpublishSheet(sheetId) {
+  return apiRequest(`/api/sheets/${sheetId}/unpublish`, { method: 'POST' });
+}
+
+export async function assignStudentToSheet(sheetId, { studentId, studentEmail }) {
+  return apiRequest(`/api/sheets/${sheetId}/assign-student`, {
+    method: 'PATCH',
+    body: JSON.stringify({
+      student_id: studentId ?? null,
+      student_email: studentEmail || null,
+    }),
+  });
+}
+
+export async function overrideEvaluation(evaluationId, { overriddenMarks, reason, teacherFeedback }) {
+  return apiRequest(`/api/evaluations/${evaluationId}/override`, {
+    method: 'POST',
+    body: JSON.stringify({
+      overridden_marks: overriddenMarks,
+      reason: reason || null,
+      teacher_feedback: teacherFeedback || null,
+    }),
+  });
+}
+
+// -----------------------------------------------------------------------------
+// Student Portal & Exam-Specific RAG AI Tutor API
+// -----------------------------------------------------------------------------
+
+export async function getStudentDashboard() {
+  return apiRequest('/api/student/dashboard');
+}
+
+export async function listStudentExams() {
+  return apiRequest('/api/student/exams');
+}
+
+export async function getStudentExamDetail(sheetId) {
+  return apiRequest(`/api/student/exams/${sheetId}`);
+}
+
+export async function getStudentExamQuestions(sheetId) {
+  return apiRequest(`/api/student/exams/${sheetId}/questions`);
+}
+
+export async function fetchStudentExamPdfBlob(sheetId, { download = false } = {}) {
+  const qs = download ? '?download=true' : '';
+  const res = await apiRequest(`/api/student/exams/${sheetId}/pdf${qs}`, { rawResponse: true });
+  return res.blob();
+}
+
+export async function getTutorChatHistory(sheetId) {
+  return apiRequest(`/api/student/exams/${sheetId}/chat`);
+}
+
+export async function sendTutorChatMessage(sheetId, { message, questionLabel = null }) {
+  return apiRequest(`/api/student/exams/${sheetId}/chat`, {
+    method: 'POST',
+    body: JSON.stringify({
+      message,
+      question_label: questionLabel || null,
+    }),
+  });
+}
+
+export async function resetTutorChatHistory(sheetId) {
+  return apiRequest(`/api/student/exams/${sheetId}/chat`, {
+    method: 'DELETE',
+  });
+}

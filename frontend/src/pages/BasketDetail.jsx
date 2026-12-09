@@ -9,11 +9,13 @@ import {
   FileUp,
   Loader2,
   Play,
+  Send,
   Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react';
 import {
+  assignStudentToSheet,
   deleteReference,
   deleteSheet,
   digitizeSheet,
@@ -21,6 +23,8 @@ import {
   listBasketSheets,
   listReferences,
   listRegisteredStudents,
+  publishSheet,
+  unpublishSheet,
   uploadAnswerSheet,
   uploadReference,
 } from '../services/api';
@@ -206,6 +210,42 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
       setSheets((prev) => prev.filter((s) => s.id !== sheetId));
     } catch (err) {
       setError(err.message || 'Failed to delete answer sheet.');
+    }
+  };
+
+  const handleTogglePublish = async (sheet) => {
+    setBusySheetId(sheet.id);
+    setBusyAction('publishing');
+    setError('');
+    setBanner('');
+    try {
+      const updated = sheet.is_published
+        ? await unpublishSheet(sheet.id)
+        : await publishSheet(sheet.id);
+      setSheets((prev) => prev.map((s) => (s.id === sheet.id ? updated : s)));
+      setBanner(
+        updated.is_published
+          ? `Results for Sheet #${sheet.id} released to student.`
+          : `Results for Sheet #${sheet.id} unpublished.`
+      );
+    } catch (err) {
+      setError(err.message || 'Failed to update result visibility.');
+    } finally {
+      setBusySheetId(null);
+      setBusyAction('');
+    }
+  };
+
+  const handleAssignStudent = async (sheetId, studentEmail) => {
+    if (!studentEmail) return;
+    setError('');
+    setBanner('');
+    try {
+      const updated = await assignStudentToSheet(sheetId, { studentEmail });
+      setSheets((prev) => prev.map((s) => (s.id === sheetId ? updated : s)));
+      setBanner(`Linked Sheet #${sheetId} to student account (${studentEmail}).`);
+    } catch (err) {
+      setError(err.message || 'Failed to assign student.');
     }
   };
 
@@ -455,14 +495,39 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
                           </td>
                           <td className="px-6 py-4 text-slate-600">{sheet.roll_number || '—'}</td>
                           <td className="px-6 py-4">
-                            <span
-                              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold capitalize ${
-                                STATUS_STYLES[displayStatus] || 'bg-slate-100 text-slate-700'
-                              }`}
-                            >
-                              {isEvaluating && <Loader2 className="h-3 w-3 animate-spin" />}
-                              {displayStatus}
-                            </span>
+                            <div className="flex flex-col gap-1">
+                              <span
+                                className={`inline-flex w-fit items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold capitalize ${
+                                  STATUS_STYLES[displayStatus] || 'bg-slate-100 text-slate-700'
+                                }`}
+                              >
+                                {isEvaluating && <Loader2 className="h-3 w-3 animate-spin" />}
+                                {displayStatus}
+                              </span>
+                              {sheet.is_published ? (
+                                <span className="inline-flex w-fit items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                                  Released
+                                </span>
+                              ) : (
+                                <span className="inline-flex w-fit items-center rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-500">
+                                  Not Released
+                                </span>
+                              )}
+                              {!sheet.student_id && students.length > 0 && (
+                                <select
+                                  defaultValue=""
+                                  onChange={(e) => handleAssignStudent(sheet.id, e.target.value)}
+                                  className="mt-0.5 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] text-slate-600"
+                                >
+                                  <option value="">Link student...</option>
+                                  {students.map((st) => (
+                                    <option key={st.id} value={st.email}>
+                                      {st.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                            </div>
                           </td>
                           <td className="px-6 py-4 font-semibold text-slate-900">
                             {sheet.evaluated_questions > 0
@@ -509,8 +574,25 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
                                 className="inline-flex items-center gap-1 rounded-lg border border-[#f3cfd6] bg-[#fbf0f2] px-3 py-1.5 text-xs font-semibold text-[#800020] hover:bg-[#f7e1e5]"
                               >
                                 <Eye className="h-3.5 w-3.5" />
-                                {sheet.status === 'evaluated' ? 'View Results' : 'View Sheet'}
+                                {sheet.status === 'evaluated' || sheet.status === 'reviewed' ? 'View Results' : 'View Sheet'}
                               </button>
+
+                              {(sheet.status === 'evaluated' || sheet.status === 'reviewed') && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy || (busySheetId === sheet.id && busyAction === 'publishing')}
+                                  onClick={() => handleTogglePublish(sheet)}
+                                  title={sheet.is_published ? 'Withdraw student access' : 'Release results to student'}
+                                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
+                                    sheet.is_published
+                                      ? 'border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                                      : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  <Send className="h-3.5 w-3.5" />
+                                  {sheet.is_published ? 'Released' : 'Release'}
+                                </button>
+                              )}
 
                               <button
                                 type="button"

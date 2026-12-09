@@ -552,6 +552,30 @@ class BatchEvaluationOutput(BaseModel):
     evaluations: List[SingleQuestionBatchEval] = Field(default_factory=list)
 
 
+class TeacherOverrideSummary(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    evaluation_id: int
+    teacher_id: int
+    original_marks: float
+    overridden_marks: float
+    reason: Optional[str] = None
+    teacher_feedback: Optional[str] = None
+    created_at: Optional[datetime] = None
+
+
+class TeacherOverrideRequest(BaseModel):
+    overridden_marks: float = Field(..., ge=0.0)
+    reason: Optional[str] = Field(default=None, max_length=2000)
+    teacher_feedback: Optional[str] = Field(default=None, max_length=4000)
+
+
+class AssignStudentRequest(BaseModel):
+    student_id: Optional[int] = None
+    student_email: Optional[str] = None
+
+
 class EvaluationItemResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -561,6 +585,9 @@ class EvaluationItemResponse(BaseModel):
     sub_question: Optional[str] = None
     max_marks: float
     awarded_marks: float
+    effective_awarded_marks: Optional[float] = None
+    is_overridden: bool = False
+    latest_override: Optional[TeacherOverrideSummary] = None
     step_breakdown: Optional[List[Dict[str, Any]]] = None
     feedback: Optional[str] = None
     evidence: Optional[Dict[str, Any]] = None
@@ -578,6 +605,9 @@ class AnswerSheetSummaryResponse(BaseModel):
     roll_number: Optional[str] = None
     pdf_path: str
     status: str
+    is_published: bool = False
+    published_at: Optional[datetime] = None
+    has_teacher_overrides: bool = False
     created_at: Optional[datetime] = None
     total_awarded_marks: float = 0.0
     total_max_marks: float = 0.0
@@ -589,3 +619,138 @@ class AnswerSheetSummaryResponse(BaseModel):
 class AnswerSheetDetailResponse(AnswerSheetSummaryResponse):
     extracted_data: Optional[Dict[str, Any]] = None
     evaluations: List[EvaluationItemResponse] = Field(default_factory=list)
+
+
+# ------------------------------------------------------------------------------
+# Student Portal & Exam-Specific RAG AI Tutor Schemas
+# ------------------------------------------------------------------------------
+
+class StudentExamItem(BaseModel):
+    sheet_id: int
+    basket_id: int
+    exam_name: str
+    subject: Optional[str] = None
+    class_name: Optional[str] = None
+    exam_date: Optional[datetime] = None
+    published_at: Optional[datetime] = None
+    roll_number: Optional[str] = None
+    is_published: bool = False
+    result_status: Literal["released", "awaiting_release", "pending_evaluation"]
+    marks_obtained: Optional[float] = None
+    max_marks: Optional[float] = None
+    official_total_marks: Optional[float] = None
+    percentage: Optional[float] = None
+    evaluated_questions: Optional[int] = None
+    has_teacher_overrides: bool = False
+
+
+class StudentDashboardSummary(BaseModel):
+    total_assigned_exams: int = 0
+    released_exams_count: int = 0
+    pending_exams_count: int = 0
+    average_percentage: Optional[float] = None
+    best_percentage: Optional[float] = None
+    total_marks_obtained: float = 0.0
+    total_max_marks: float = 0.0
+
+
+class StudentDashboardResponse(BaseModel):
+    student: UserResponse
+    summary: StudentDashboardSummary
+    exams: List[StudentExamItem] = Field(default_factory=list)
+
+
+class StudentOverrideInfo(BaseModel):
+    original_marks: float
+    overridden_marks: float
+    reason: Optional[str] = None
+    teacher_feedback: Optional[str] = None
+    updated_at: Optional[datetime] = None
+
+
+class StudentQuestionEvaluationItem(BaseModel):
+    evaluation_id: int
+    question_number: str
+    sub_question: Optional[str] = None
+    question_label: str
+    question_text: Optional[str] = None
+    digitized_answer: Optional[Dict[str, Any]] = None
+    max_marks: float
+    ai_awarded_marks: float
+    awarded_marks: float
+    marks_deducted: float
+    is_overridden: bool = False
+    override_info: Optional[StudentOverrideInfo] = None
+    evaluation_status: str
+    categories: List[Dict[str, Any]] = Field(default_factory=list)
+    step_breakdown: List[Dict[str, Any]] = Field(default_factory=list)
+    correct_points: List[str] = Field(default_factory=list)
+    incorrect_points: List[str] = Field(default_factory=list)
+    missing_concepts: List[str] = Field(default_factory=list)
+    deduction_reasons: List[str] = Field(default_factory=list)
+    areas_to_improve: List[str] = Field(default_factory=list)
+    improvement_feedback: Optional[str] = None
+    ai_feedback: Optional[str] = None
+
+
+class StudentExamDetailResponse(BaseModel):
+    sheet_id: int
+    basket_id: int
+    exam_name: str
+    subject: Optional[str] = None
+    class_name: Optional[str] = None
+    exam_date: Optional[datetime] = None
+    published_at: Optional[datetime] = None
+    student_name: Optional[str] = None
+    roll_number: Optional[str] = None
+    total_marks_obtained: float
+    max_marks: float
+    official_total_marks: Optional[float] = None
+    percentage: float
+    questions_evaluated: int
+    has_teacher_overrides: bool = False
+    overall_strengths: List[str] = Field(default_factory=list)
+    overall_improvements: List[str] = Field(default_factory=list)
+    questions: List[StudentQuestionEvaluationItem] = Field(default_factory=list)
+
+
+class TutorSourceCitation(BaseModel):
+    source_type: str  # "student_answer" | "evaluation" | "teacher_override" | "marking_scheme" | "answer_key" | "lecture_notes"
+    label: str
+    question_label: Optional[str] = None
+    excerpt: Optional[str] = None
+
+
+class TutorChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=2000)
+    question_label: Optional[str] = Field(default=None, max_length=50)
+
+    @field_validator("message")
+    @classmethod
+    def strip_message(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Message cannot be empty.")
+        return cleaned
+
+
+class TutorChatMessageResponse(BaseModel):
+    id: int
+    sender: Literal["student", "assistant"]
+    message: str
+    sources: List[TutorSourceCitation] = Field(default_factory=list)
+    created_at: Optional[datetime] = None
+
+
+class TutorChatReplyResponse(BaseModel):
+    sheet_id: int
+    user_message: TutorChatMessageResponse
+    assistant_message: TutorChatMessageResponse
+    in_scope: bool = True
+    model_used: Optional[str] = None
+
+
+class TutorChatHistoryResponse(BaseModel):
+    sheet_id: int
+    exam_name: str
+    messages: List[TutorChatMessageResponse] = Field(default_factory=list)
