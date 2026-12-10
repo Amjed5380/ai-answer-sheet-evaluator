@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+import secrets
 import sqlalchemy as sa
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.dialects.postgresql import JSONB
@@ -107,6 +109,23 @@ def _apply_safe_migrations(target_engine) -> None:
     existing_tables = set(inspector.get_table_names())
 
     migrations: list[str] = []
+    if "users" in existing_tables:
+        user_cols = {col["name"] for col in inspector.get_columns("users")}
+        if "teacher_unique_id" not in user_cols:
+            migrations.append(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS teacher_unique_id VARCHAR(64) NULL"
+            )
+        # Ensure teacher_unique_id is indexed (non-unique) so multiple teachers can share the unified code
+        migrations.append(
+            "ALTER TABLE users DROP CONSTRAINT IF EXISTS users_teacher_unique_id_key"
+        )
+        migrations.append(
+            "DROP INDEX IF EXISTS ix_users_teacher_unique_id"
+        )
+        migrations.append(
+            "CREATE INDEX IF NOT EXISTS ix_users_teacher_unique_id ON users (teacher_unique_id)"
+        )
+
     if "answer_sheets" in existing_tables:
         sheet_cols = {col["name"] for col in inspector.get_columns("answer_sheets")}
         if "is_published" not in sheet_cols:
@@ -130,3 +149,50 @@ def _apply_safe_migrations(target_engine) -> None:
             for stmt in migrations:
                 conn.execute(sa.text(stmt))
                 logger.info(f"Applied safe DB migration: {stmt}")
+
+    _ensure_teacher_unique_ids(target_engine)
+
+
+def _ensure_teacher_unique_ids(target_engine) -> None:
+    """
+    Ensure a unified reusable Teacher Registration Code exists in teacher_access_codes
+    and backfill any legacy teacher account without teacher_unique_id.
+    """
+    from app.models import TeacherAccessCode, User
+
+    with SessionLocal() as db:
+        unified = (
+            db.query(TeacherAccessCode)
+            .filter(TeacherAccessCode.is_used.is_(False))
+            .order_by(TeacherAccessCode.id.asc())
+            .first()
+        )
+        if unified is None:
+            unified_code = f"TCH-{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}"
+            while db.query(TeacherAccessCode).filter(TeacherAccessCode.code == unified_code).first() is not None:
+                unified_code = f"TCH-{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}"
+            unified = TeacherAccessCode(
+                code=unified_code,
+                label="Unified Teacher Registration Code",
+                is_used=False,
+            )
+            db.add(unified)
+            db.commit()
+            db.refresh(unified)
+            logger.info(
+                f"Created unified Teacher Registration Code in database: '{unified.code}'"
+            )
+
+        legacy_teachers = (
+            db.query(User)
+            .filter(User.role == "teacher", User.teacher_unique_id.is_(None))
+            .order_by(User.id.asc())
+            .all()
+        )
+        for teacher in legacy_teachers:
+            teacher.teacher_unique_id = unified.code
+            logger.info(
+                f"Assigned unified Teacher Code '{unified.code}' to existing teacher user_id={teacher.id}."
+            )
+
+        db.commit()

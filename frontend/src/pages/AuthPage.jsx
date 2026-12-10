@@ -1,13 +1,14 @@
 import React, { useState } from 'react';
-import { BookOpenCheck, GraduationCap, Lock, Mail, User, UserCheck, AlertCircle } from 'lucide-react';
+import { BookOpenCheck, GraduationCap, KeyRound, Lock, Mail, User, UserCheck, AlertCircle } from 'lucide-react';
 import { loginUser, registerUser } from '../services/api';
 
-export default function AuthPage({ onAuthSuccess, onOpenQuickExtractor }) {
+export default function AuthPage({ onAuthSuccess }) {
   const [mode, setMode] = useState('login'); // 'login' | 'register'
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [role, setRole] = useState('teacher');
+  const [teacherUniqueId, setTeacherUniqueId] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -19,7 +20,13 @@ export default function AuthPage({ onAuthSuccess, onOpenQuickExtractor }) {
       const data =
         mode === 'login'
           ? await loginUser({ email, password })
-          : await registerUser({ name, email, password, role });
+          : await registerUser({
+              name,
+              email,
+              password,
+              role,
+              teacherUniqueId: role === 'teacher' ? teacherUniqueId : '',
+            });
       onAuthSuccess(data.user);
     } catch (err) {
       setError(err.message || 'Authentication failed.');
@@ -93,7 +100,7 @@ export default function AuthPage({ onAuthSuccess, onOpenQuickExtractor }) {
                       minLength={2}
                       value={name}
                       onChange={(e) => setName(e.target.value)}
-                      placeholder="Prof. Sharma / Rahul Verma"
+                      placeholder="FULL NAME"
                       className="w-full rounded-xl border border-slate-300 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 focus:border-[#800020] focus:outline-none focus:ring-2 focus:ring-[#800020]/15"
                     />
                   </div>
@@ -106,7 +113,10 @@ export default function AuthPage({ onAuthSuccess, onOpenQuickExtractor }) {
                   <div className="grid grid-cols-2 gap-2.5">
                     <button
                       type="button"
-                      onClick={() => setRole('teacher')}
+                      onClick={() => {
+                        setRole('teacher');
+                        setError('');
+                      }}
                       className={`flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-sm font-medium transition ${
                         role === 'teacher'
                           ? 'border-[#800020] bg-[#fbf0f2] text-[#800020]'
@@ -118,7 +128,11 @@ export default function AuthPage({ onAuthSuccess, onOpenQuickExtractor }) {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setRole('student')}
+                      onClick={() => {
+                        setRole('student');
+                        setTeacherUniqueId('');
+                        setError('');
+                      }}
                       className={`flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-sm font-medium transition ${
                         role === 'student'
                           ? 'border-[#800020] bg-[#fbf0f2] text-[#800020]'
@@ -130,6 +144,30 @@ export default function AuthPage({ onAuthSuccess, onOpenQuickExtractor }) {
                     </button>
                   </div>
                 </div>
+
+                {role === 'teacher' && (
+                  <div>
+                    <label className="block text-xs font-semibold uppercase tracking-wide text-slate-600 mb-1.5">
+                      Teacher ID
+                    </label>
+                    <div className="relative">
+                      <KeyRound className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+                      <input
+                        type="text"
+                        required
+                        minLength={4}
+                        maxLength={64}
+                        value={teacherUniqueId}
+                        onChange={(e) => setTeacherUniqueId(e.target.value.toUpperCase())}
+                        placeholder="Unique ID"
+                        className="w-full rounded-xl border border-slate-300 bg-white py-2 pl-9 pr-3 font-mono text-sm uppercase placeholder:font-sans placeholder:normal-case text-slate-900 focus:border-[#800020] focus:outline-none focus:ring-2 focus:ring-[#800020]/15"
+                      />
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      Enter your authorized Teacher ID.
+                    </p>
+                  </div>
+                )}
               </>
             )}
 
@@ -144,7 +182,7 @@ export default function AuthPage({ onAuthSuccess, onOpenQuickExtractor }) {
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="teacher@college.edu"
+                  placeholder="Enter your email address"
                   className="w-full rounded-xl border border-slate-300 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 focus:border-[#800020] focus:outline-none focus:ring-2 focus:ring-[#800020]/15"
                 />
               </div>
@@ -159,11 +197,11 @@ export default function AuthPage({ onAuthSuccess, onOpenQuickExtractor }) {
                 <input
                   type="password"
                   required
-                  minLength={6}
+                  minLength={mode === 'register' ? 6 : undefined}
                   maxLength={72}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Minimum 6 characters"
+                  placeholder="Enter your password"
                   className="w-full rounded-xl border border-slate-300 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 focus:border-[#800020] focus:outline-none focus:ring-2 focus:ring-[#800020]/15"
                 />
               </div>
@@ -181,16 +219,6 @@ export default function AuthPage({ onAuthSuccess, onOpenQuickExtractor }) {
                 : 'Create Account & Sign In'}
             </button>
           </form>
-
-          <div className="mt-5 border-t border-slate-100 pt-4 text-center">
-            <button
-              type="button"
-              onClick={onOpenQuickExtractor}
-              className="text-xs font-medium text-slate-500 underline-offset-2 hover:text-[#800020] hover:underline"
-            >
-              Or use standalone Phase 1 Quick PDF Extractor (no login)
-            </button>
-          </div>
         </div>
       </div>
     </div>

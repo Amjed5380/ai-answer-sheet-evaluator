@@ -75,10 +75,14 @@ async function apiRequest(path, options = {}) {
 // Auth API
 // -----------------------------------------------------------------------------
 
-export async function registerUser({ name, email, password, role }) {
+export async function registerUser({ name, email, password, role, teacherUniqueId = '' }) {
+  const payload = { name, email, password, role };
+  if (role === 'teacher' && teacherUniqueId?.trim()) {
+    payload.teacher_unique_id = teacherUniqueId.trim();
+  }
   const data = await apiRequest('/api/auth/register', {
     method: 'POST',
-    body: JSON.stringify({ name, email, password, role }),
+    body: JSON.stringify(payload),
   });
   saveAuthSession(data.access_token, data.user);
   return data;
@@ -99,6 +103,26 @@ export async function fetchCurrentUser() {
 
 export async function listRegisteredStudents() {
   return apiRequest('/api/auth/students');
+}
+
+export async function listTeacherAccessCodes() {
+  return apiRequest('/api/auth/teacher-ids');
+}
+
+export async function createTeacherAccessCode({ code = '', label = '' } = {}) {
+  return apiRequest('/api/auth/teacher-ids', {
+    method: 'POST',
+    body: JSON.stringify({
+      code: code?.trim() || null,
+      label: label?.trim() || null,
+    }),
+  });
+}
+
+export async function deleteTeacherAccessCode(codeId) {
+  return apiRequest(`/api/auth/teacher-ids/${codeId}`, {
+    method: 'DELETE',
+  });
 }
 
 // -----------------------------------------------------------------------------
@@ -185,19 +209,7 @@ export async function evaluateSheet(sheetId, defaultMaxMarks = 10.0) {
   });
 }
 
-export async function evaluateSheetStream(
-  sheetId,
-  { defaultMaxMarks = 10.0, onEvent, signal } = {}
-) {
-  const res = await apiRequest(
-    `/api/sheets/${sheetId}/evaluate/stream?default_max_marks=${defaultMaxMarks}`,
-    {
-      method: 'POST',
-      rawResponse: true,
-      signal,
-    }
-  );
-
+async function readSseStream(res, onEvent) {
   if (!res.body) {
     throw new Error('Streaming is not supported by this browser.');
   }
@@ -205,7 +217,6 @@ export async function evaluateSheetStream(
   const reader = res.body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
-  let completedSheet = null;
 
   const processFrame = (frame) => {
     const lines = frame.split('\n');
@@ -215,12 +226,6 @@ export async function evaluateSheetStream(
       if (!jsonStr) continue;
       const evt = JSON.parse(jsonStr);
       if (onEvent) onEvent(evt);
-      if (evt.event === 'evaluation_failed' || evt.event === 'error') {
-        throw new Error(evt.message || evt.error || 'Streaming evaluation failed.');
-      }
-      if ((evt.event === 'evaluation_completed' || evt.event === 'completed') && evt.sheet) {
-        completedSheet = evt.sheet;
-      }
     }
   };
 
@@ -242,6 +247,31 @@ export async function evaluateSheetStream(
   if (buffer.trim()) {
     processFrame(buffer);
   }
+}
+
+export async function evaluateSheetStream(
+  sheetId,
+  { defaultMaxMarks = 10.0, onEvent, signal } = {}
+) {
+  const res = await apiRequest(
+    `/api/sheets/${sheetId}/evaluate/stream?default_max_marks=${defaultMaxMarks}`,
+    {
+      method: 'POST',
+      rawResponse: true,
+      signal,
+    }
+  );
+
+  let completedSheet = null;
+  await readSseStream(res, (evt) => {
+    if (onEvent) onEvent(evt);
+    if (evt.event === 'evaluation_failed' || evt.event === 'error') {
+      throw new Error(evt.message || evt.error || 'Streaming evaluation failed.');
+    }
+    if ((evt.event === 'evaluation_completed' || evt.event === 'completed') && evt.sheet) {
+      completedSheet = evt.sheet;
+    }
+  });
 
   if (!completedSheet) {
     throw new Error('Evaluation stream ended before returning final results.');
@@ -320,6 +350,37 @@ export async function sendTutorChatMessage(sheetId, { message, questionLabel = n
       question_label: questionLabel || null,
     }),
   });
+}
+
+export async function sendTutorChatMessageStream(
+  sheetId,
+  { message, questionLabel = null, onEvent, signal } = {}
+) {
+  const res = await apiRequest(`/api/student/exams/${sheetId}/chat/stream`, {
+    method: 'POST',
+    body: JSON.stringify({
+      message,
+      question_label: questionLabel || null,
+    }),
+    rawResponse: true,
+    signal,
+  });
+
+  let finalReply = null;
+  await readSseStream(res, (evt) => {
+    if (onEvent) onEvent(evt);
+    if (evt.event === 'error') {
+      throw new Error(evt.message || evt.error || 'ExamBuddy stream failed.');
+    }
+    if (evt.event === 'done' && evt.reply) {
+      finalReply = evt.reply;
+    }
+  });
+
+  if (!finalReply) {
+    throw new Error('ExamBuddy stream ended before completing the response.');
+  }
+  return finalReply;
 }
 
 export async function resetTutorChatHistory(sheetId) {

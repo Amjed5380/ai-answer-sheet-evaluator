@@ -1,5 +1,7 @@
+import json
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import require_student
@@ -119,6 +121,44 @@ def send_tutor_chat_message(
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
     except RuntimeError as e:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e))
+
+
+@router.post("/exams/{sheet_id}/chat/stream")
+def send_tutor_chat_message_stream(
+    sheet_id: int,
+    payload: TutorChatRequest,
+    db: Session = Depends(get_db),
+    student: User = Depends(require_student),
+):
+    """Stream ExamBuddy search status, token deltas, and final persisted turn via SSE."""
+    student_service.get_owned_sheet(db, sheet_id, student, require_published=True)
+
+    def event_stream():
+        try:
+            for ev in tutor_service.ask_tutor_stream(
+                db=db,
+                sheet_id=sheet_id,
+                student=student,
+                message=payload.message,
+                question_label=payload.question_label,
+            ):
+                yield f"data: {json.dumps(ev, default=str)}\n\n"
+        except (ValueError, RuntimeError) as e:
+            yield f"data: {json.dumps({'event': 'error', 'message': str(e)})}\n\n"
+        except Exception:
+            yield (
+                f"data: {json.dumps({'event': 'error', 'message': 'ExamBuddy could not respond right now. Please try again in a moment.'})}\n\n"
+            )
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.delete("/exams/{sheet_id}/chat")

@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
 import pymupdf
@@ -666,3 +667,45 @@ def test_tutor_cross_student_and_history_isolation_and_failure_handling(portal_e
     )
     assert r_fail.status_code == 502
     assert "temporarily unavailable" in r_fail.json()["detail"].lower()
+
+
+def test_tutor_streaming_chat_events_and_persistence(portal_env):
+    client, db, tokens, mock_llm, _ = portal_env
+
+    def fake_stream_text(**kwargs):
+        yield {"event": "delta", "delta": "In Question 1, "}
+        yield {"event": "delta", "delta": "you scored 3 / 5."}
+        yield {
+            "event": "result",
+            "text": "In Question 1, you scored 3 / 5.",
+            "metadata": mock_llm.last_metadata,
+        }
+
+    mock_llm.stream_text.side_effect = fake_stream_text
+
+    resp = client.post(
+        "/api/student/exams/101/chat/stream",
+        headers=_auth(tokens["student1"]),
+        json={"message": "Why did I lose marks in Question 1?"},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+
+    events = [
+        json.loads(line[5:].strip())
+        for line in resp.text.splitlines()
+        if line.startswith("data:") and line[5:].strip()
+    ]
+    event_types = [ev["event"] for ev in events]
+    assert "status" in event_types
+    assert event_types.count("delta") == 2
+    assert event_types[-1] == "done"
+
+    done_reply = events[-1]["reply"]
+    assert done_reply["in_scope"] is True
+    assert done_reply["assistant_message"]["message"] == "In Question 1, you scored 3 / 5."
+
+    # Verify turn was persisted in chat history
+    hist = client.get("/api/student/exams/101/chat", headers=_auth(tokens["student1"]))
+    assert hist.status_code == 200
+    assert len(hist.json()["messages"]) == 2

@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from app.api.dependencies import require_student, require_teacher
 from app.database import get_db
 from app.main import app
-from app.models import User
+from app.models import TeacherAccessCode, User
 from app.services.auth_service import (
     create_access_token,
     decode_access_token,
@@ -34,6 +34,12 @@ class FakeQuery:
             lambda u: getattr(u, col_name) == val,
         )
 
+    def order_by(self, *args, **kwargs):
+        return self
+
+    def all(self):
+        return [item for item in self._store if self._filter_fn is None or self._filter_fn(item)]
+
     def first(self):
         for item in self._store:
             if self._filter_fn is None or self._filter_fn(item):
@@ -44,26 +50,47 @@ class FakeQuery:
 class FakeDBSession:
     def __init__(self):
         self.users = []
-        self._next_id = 1
+        self.teacher_codes = [
+            TeacherAccessCode(id=1, code="TCH-TEST-001", label="Seeded Test ID", is_used=False),
+            TeacherAccessCode(id=2, code="TCH-TEST-002", label="Second Test ID", is_used=False),
+        ]
+        self._next_user_id = 1
+        self._next_code_id = 3
+        self._pending = []
 
     def query(self, model):
-        assert model is User
-        return FakeQuery(self.users)
+        if model is User:
+            return FakeQuery(self.users)
+        if model is TeacherAccessCode:
+            return FakeQuery(self.teacher_codes)
+        raise AssertionError(f"Unsupported model query: {model}")
 
     def add(self, obj):
-        self._pending = obj
+        self._pending.append(obj)
+
+    def delete(self, obj):
+        if isinstance(obj, TeacherAccessCode) and obj in self.teacher_codes:
+            self.teacher_codes.remove(obj)
 
     def commit(self):
-        if hasattr(self, "_pending") and self._pending is not None:
-            obj = self._pending
-            if obj.id is None:
-                obj.id = self._next_id
-                self._next_id += 1
-            if obj.created_at is None:
-                obj.created_at = datetime.now(timezone.utc)
-            if obj not in self.users:
-                self.users.append(obj)
-            self._pending = None
+        for obj in self._pending:
+            if isinstance(obj, User):
+                if obj.id is None:
+                    obj.id = self._next_user_id
+                    self._next_user_id += 1
+                if obj.created_at is None:
+                    obj.created_at = datetime.now(timezone.utc)
+                if obj not in self.users:
+                    self.users.append(obj)
+            elif isinstance(obj, TeacherAccessCode):
+                if obj.id is None:
+                    obj.id = self._next_code_id
+                    self._next_code_id += 1
+                if obj.created_at is None:
+                    obj.created_at = datetime.now(timezone.utc)
+                if obj not in self.teacher_codes:
+                    self.teacher_codes.append(obj)
+        self._pending = []
 
     def refresh(self, obj):
         pass
@@ -128,9 +155,9 @@ def test_jwt_expired_token_rejected():
 # ------------------------------------------------------------------------------
 
 def test_register_and_login_teacher(auth_client):
-    client, _ = auth_client
+    client, fake_db = auth_client
 
-    # Register teacher
+    # Register teacher with authorized Teacher Unique ID (case-insensitive normalized)
     reg_resp = client.post(
         "/api/auth/register",
         json={
@@ -138,6 +165,7 @@ def test_register_and_login_teacher(auth_client):
             "name": "Prof. Sharma",
             "password": "StrongPassword123",
             "role": "teacher",
+            "teacher_unique_id": "tch-test-001",
         },
     )
     assert reg_resp.status_code == 201
@@ -145,13 +173,19 @@ def test_register_and_login_teacher(auth_client):
     assert data["token_type"] == "bearer"
     assert data["user"]["email"] == "prof.sharma@college.edu"  # Normalized lowercase
     assert data["user"]["role"] == "teacher"
+    assert data["user"]["teacher_unique_id"] == "TCH-TEST-001"
     assert "hashed_password" not in data["user"]
     assert "password" not in data["user"]
+    # Unified code remains reusable for additional teachers
+    assert fake_db.teacher_codes[0].is_used is False
 
-    # Login with same credentials
+    # Login with email + password only (Teacher Unique ID is only required during registration)
     login_resp = client.post(
         "/api/auth/login",
-        json={"email": "prof.sharma@college.edu", "password": "StrongPassword123"},
+        json={
+            "email": "prof.sharma@college.edu",
+            "password": "StrongPassword123",
+        },
     )
     assert login_resp.status_code == 200
     token = login_resp.json()["access_token"]
@@ -161,6 +195,7 @@ def test_register_and_login_teacher(auth_client):
     assert me_resp.status_code == 200
     assert me_resp.json()["email"] == "prof.sharma@college.edu"
     assert me_resp.json()["role"] == "teacher"
+    assert me_resp.json()["teacher_unique_id"] == "TCH-TEST-001"
 
 
 def test_duplicate_email_returns_409(auth_client):
@@ -207,14 +242,14 @@ def test_login_invalid_credentials_returns_401(auth_client):
         json={"email": "rahul@college.edu", "password": "WrongPassword"},
     )
     assert bad_pw.status_code == 401
-    assert bad_pw.json()["detail"] == "Invalid email or password."
+    assert bad_pw.json()["detail"] == "Incorrect email or password."
 
     missing_user = client.post(
         "/api/auth/login",
         json={"email": "nobody@college.edu", "password": "CorrectPassword"},
     )
     assert missing_user.status_code == 401
-    assert missing_user.json()["detail"] == "Invalid email or password."
+    assert missing_user.json()["detail"] == "Incorrect email or password."
 
 
 def test_me_requires_valid_token(auth_client):
@@ -240,12 +275,20 @@ def test_rbac_teacher_and_student_guards(auth_client):
     # Register one teacher and one student
     t_resp = client.post(
         "/api/auth/register",
-        json={"email": "t@c.edu", "name": "Teacher", "password": "Password1", "role": "teacher"},
+        json={
+            "email": "t@c.edu",
+            "name": "Teacher",
+            "password": "Password1",
+            "role": "teacher",
+            "teacher_unique_id": "TCH-TEST-001",
+        },
     )
+    assert t_resp.status_code == 201
     s_resp = client.post(
         "/api/auth/register",
         json={"email": "s@c.edu", "name": "Student", "password": "Password1", "role": "student"},
     )
+    assert s_resp.status_code == 201
     t_user = fake_db.users[0]
     s_user = fake_db.users[1]
 
@@ -261,3 +304,86 @@ def test_rbac_teacher_and_student_guards(auth_client):
     with pytest.raises(HTTPException) as exc_info2:
         require_student(current_user=t_user)
     assert exc_info2.value.status_code == 403
+
+
+def test_teacher_unique_id_enforcement_and_management(auth_client):
+    client, _ = auth_client
+
+    # 1. Teacher signup without Teacher Unique ID -> 400
+    missing_resp = client.post(
+        "/api/auth/register",
+        json={
+            "email": "unauth@college.edu",
+            "name": "Unauthorized",
+            "password": "Password123",
+            "role": "teacher",
+        },
+    )
+    assert missing_resp.status_code == 400
+
+    # 2. Teacher signup with unknown Teacher Unique ID -> 403
+    invalid_resp = client.post(
+        "/api/auth/register",
+        json={
+            "email": "unauth@college.edu",
+            "name": "Unauthorized",
+            "password": "Password123",
+            "role": "teacher",
+            "teacher_unique_id": "TCH-FAKE-999",
+        },
+    )
+    assert invalid_resp.status_code == 403
+
+    # 3. Multiple teachers can register with the same unified code and sign in with email + password
+    t1_resp = client.post(
+        "/api/auth/register",
+        json={
+            "email": "t1@college.edu",
+            "name": "Teacher One",
+            "password": "Password123",
+            "role": "teacher",
+            "teacher_unique_id": "TCH-TEST-001",
+        },
+    )
+    assert t1_resp.status_code == 201
+    t1_token = t1_resp.json()["access_token"]
+
+    t2_resp = client.post(
+        "/api/auth/register",
+        json={
+            "email": "t2@college.edu",
+            "name": "Teacher Two",
+            "password": "Password123",
+            "role": "teacher",
+            "teacher_unique_id": "TCH-TEST-001",
+        },
+    )
+    assert t2_resp.status_code == 201
+    assert t2_resp.json()["user"]["teacher_unique_id"] == "TCH-TEST-001"
+
+    t2_login = client.post(
+        "/api/auth/login",
+        json={
+            "email": "t2@college.edu",
+            "password": "Password123",
+        },
+    )
+    assert t2_login.status_code == 200
+
+    # 4. Student cannot access /api/auth/teacher-ids
+    s_resp = client.post(
+        "/api/auth/register",
+        json={"email": "stu@college.edu", "name": "Student", "password": "Password123", "role": "student"},
+    )
+    s_token = s_resp.json()["access_token"]
+    assert client.get("/api/auth/teacher-ids", headers={"Authorization": f"Bearer {s_token}"}).status_code == 403
+
+    # 5. Teacher can create/rotate an additional unified code in DB
+    gen_resp = client.post(
+        "/api/auth/teacher-ids",
+        headers={"Authorization": f"Bearer {t1_token}"},
+        json={"code": "TCH-DEPT-2026", "label": "Physics Faculty"},
+    )
+    assert gen_resp.status_code == 201
+    assert gen_resp.json()["code"] == "TCH-DEPT-2026"
+    assert gen_resp.json()["is_used"] is False

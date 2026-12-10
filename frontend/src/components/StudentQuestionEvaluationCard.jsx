@@ -100,7 +100,7 @@ export default function StudentQuestionEvaluationCard({ question, onAskTutor }) 
               className="inline-flex items-center gap-1.5 rounded-xl border border-[#e7b4bf] bg-[#fbf0f2] px-3 py-1.5 text-xs font-semibold text-[#800020] transition hover:bg-[#f5dce1]"
             >
               <Bot className="h-3.5 w-3.5" />
-              Ask AI Tutor
+              Ask ExamBuddy
             </button>
           )}
         </div>
@@ -238,7 +238,7 @@ export default function StudentQuestionEvaluationCard({ question, onAskTutor }) 
             deduction_reasons.length === 0 && (
               <p className="flex items-center gap-1 italic text-slate-500">
                 <HelpCircle className="h-3.5 w-3.5" />
-                No additional written improvement feedback recorded. Use Ask AI Tutor for a detailed explanation.
+                No additional written improvement feedback recorded. Use Ask ExamBuddy for a detailed explanation.
               </p>
             )
           )}
@@ -369,7 +369,7 @@ export default function StudentQuestionEvaluationCard({ question, onAskTutor }) 
             className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#800020] hover:underline"
           >
             <MessageSquarePlus className="h-3.5 w-3.5" />
-            Discuss Question {question_label} with AI Tutor
+            Discuss Question {question_label} with ExamBuddy
           </button>
         </div>
       )}

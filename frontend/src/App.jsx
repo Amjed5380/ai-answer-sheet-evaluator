@@ -76,7 +76,6 @@ export default function App() {
           setUser(loggedInUser);
           setMode('portal');
         }}
-        onOpenQuickExtractor={() => setMode('phase1')}
       />
     );
   }

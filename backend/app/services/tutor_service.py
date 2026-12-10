@@ -1,5 +1,5 @@
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -304,19 +304,15 @@ class TutorService:
         db.refresh(assistant_row)
         return user_row, assistant_row
 
-    def ask_tutor(
+    def _prepare_tutor_turn(
         self,
         db: Session,
         sheet_id: int,
         student: User,
         message: str,
         question_label: Optional[str] = None,
-    ) -> TutorChatReplyResponse:
-        """
-        Execute the full authenticated, exam-scoped RAG tutor workflow:
-        auth -> ownership & release check -> retrieve context -> backend scope check
-        -> construct grounded prompt -> CHAT_MODEL (+ fallback) -> save turn -> return.
-        """
+    ) -> Dict[str, Any]:
+        """Validate access, retrieve grounded exam context, classify scope, and build prompt."""
         sheet = self.student_service.get_owned_sheet(
             db, sheet_id, student, require_published=True
         )
@@ -338,6 +334,58 @@ class TutorService:
         )
 
         if verdict != "ok" and canned_reply is not None:
+            return {
+                "sheet": sheet,
+                "retrieved_ctx": retrieved_ctx,
+                "verdict": verdict,
+                "canned_reply": canned_reply,
+                "user_prompt": None,
+            }
+
+        history_dicts = [
+            {"sender": r.sender, "message": r.message}
+            for r in history_rows[-6:]
+        ]
+        user_prompt = build_tutor_user_prompt(
+            exam_header=retrieved_ctx.exam_header,
+            retrieved_context=retrieved_ctx.context_text,
+            conversation_history=history_dicts,
+            student_message=message,
+        )
+        return {
+            "sheet": sheet,
+            "retrieved_ctx": retrieved_ctx,
+            "verdict": verdict,
+            "canned_reply": None,
+            "user_prompt": user_prompt,
+        }
+
+    def ask_tutor(
+        self,
+        db: Session,
+        sheet_id: int,
+        student: User,
+        message: str,
+        question_label: Optional[str] = None,
+    ) -> TutorChatReplyResponse:
+        """
+        Execute the full authenticated, exam-scoped RAG tutor workflow:
+        auth -> ownership & release check -> retrieve context -> backend scope check
+        -> construct grounded prompt -> CHAT_MODEL (+ fallback) -> save turn -> return.
+        """
+        prepared = self._prepare_tutor_turn(
+            db=db,
+            sheet_id=sheet_id,
+            student=student,
+            message=message,
+            question_label=question_label,
+        )
+        sheet = prepared["sheet"]
+        retrieved_ctx = prepared["retrieved_ctx"]
+        verdict = prepared["verdict"]
+        canned_reply = prepared["canned_reply"]
+
+        if canned_reply is not None:
             user_row, assistant_row = self._save_turn(
                 db=db,
                 sheet_id=sheet.id,
@@ -354,17 +402,7 @@ class TutorService:
                 model_used=None,
             )
 
-        history_dicts = [
-            {"sender": r.sender, "message": r.message}
-            for r in history_rows[-6:]
-        ]
-        user_prompt = build_tutor_user_prompt(
-            exam_header=retrieved_ctx.exam_header,
-            retrieved_context=retrieved_ctx.context_text,
-            conversation_history=history_dicts,
-            student_message=message,
-        )
-
+        user_prompt = prepared["user_prompt"]
         chat_model = settings.get_chat_model()
         fallback_model = settings.get_llm_fallback_model()
         model_used: Optional[str] = chat_model
@@ -405,3 +443,108 @@ class TutorService:
             in_scope=True,
             model_used=model_used,
         )
+
+    def ask_tutor_stream(
+        self,
+        db: Session,
+        sheet_id: int,
+        student: User,
+        message: str,
+        question_label: Optional[str] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        """
+        Stream live search status, incremental LLM answer tokens, and the final
+        persisted TutorChatReplyResponse payload over SSE.
+        """
+        yield {
+            "event": "status",
+            "stage": "searching",
+            "message": "Searching your answer sheet & exam references...",
+        }
+
+        prepared = self._prepare_tutor_turn(
+            db=db,
+            sheet_id=sheet_id,
+            student=student,
+            message=message,
+            question_label=question_label,
+        )
+        sheet = prepared["sheet"]
+        retrieved_ctx = prepared["retrieved_ctx"]
+        verdict = prepared["verdict"]
+        canned_reply = prepared["canned_reply"]
+
+        if canned_reply is not None:
+            user_row, assistant_row = self._save_turn(
+                db=db,
+                sheet_id=sheet.id,
+                student_id=student.id,
+                user_text=message,
+                assistant_text=canned_reply,
+                sources=[],
+            )
+            reply = TutorChatReplyResponse(
+                sheet_id=sheet.id,
+                user_message=self._to_message_response(user_row),
+                assistant_message=self._to_message_response(assistant_row),
+                in_scope=(verdict == "clarify"),
+                model_used=None,
+            )
+            yield {"event": "delta", "delta": canned_reply}
+            yield {"event": "done", "reply": reply.model_dump(mode="json")}
+            return
+
+        yield {
+            "event": "status",
+            "stage": "generating",
+            "message": "Drafting explanation from your exam references...",
+        }
+
+        user_prompt = prepared["user_prompt"]
+        chat_model = settings.get_chat_model()
+        fallback_model = settings.get_llm_fallback_model()
+        model_used: Optional[str] = chat_model
+        reply_text = ""
+
+        try:
+            for ev in self.llm_provider.stream_text(
+                prompt=user_prompt,
+                system_prompt=STUDENT_TUTOR_SYSTEM_PROMPT,
+                model=chat_model,
+                fallback_model=fallback_model,
+                temperature=0.2,
+            ):
+                ev_type = ev.get("event")
+                if ev_type in ("delta", "reset"):
+                    yield ev
+                elif ev_type == "result":
+                    reply_text = (ev.get("text") or "").strip()
+                    meta = ev.get("metadata") or getattr(self.llm_provider, "last_metadata", None)
+                    if meta and getattr(meta, "model_used", None):
+                        model_used = meta.model_used
+
+            if not reply_text:
+                raise RuntimeError("Chat model returned an empty response.")
+        except Exception as e:
+            logger.error(f"Streamed AI Tutor generation failed for sheet={sheet.id}: {e}")
+            raise RuntimeError(
+                "ExamBuddy is temporarily unavailable due to a model or rate-limit issue. "
+                "Please try again in a few moments."
+            ) from e
+
+        user_row, assistant_row = self._save_turn(
+            db=db,
+            sheet_id=sheet.id,
+            student_id=student.id,
+            user_text=message,
+            assistant_text=reply_text,
+            sources=retrieved_ctx.sources,
+        )
+        reply = TutorChatReplyResponse(
+            sheet_id=sheet.id,
+            user_message=self._to_message_response(user_row),
+            assistant_message=self._to_message_response(assistant_row),
+            in_scope=True,
+            model_used=model_used,
+        )
+        yield {"event": "done", "reply": reply.model_dump(mode="json")}

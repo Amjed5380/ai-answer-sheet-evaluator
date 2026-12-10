@@ -22,6 +22,7 @@ class User(Base):
     name = Column(String(255), nullable=False)
     hashed_password = Column(String(255), nullable=False)
     role = Column(String(50), nullable=False, default="student")  # "teacher" or "student"
+    teacher_unique_id = Column(String(64), index=True, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     # Relationships
@@ -154,3 +155,16 @@ class ChatMessage(Base):
     # Relationships
     answer_sheet = relationship("AnswerSheet", back_populates="chat_messages")
     user = relationship("User", back_populates="chat_messages")
+
+
+class TeacherAccessCode(Base):
+    __tablename__ = "teacher_access_codes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    code = Column(String(64), unique=True, index=True, nullable=False)
+    label = Column(String(255), nullable=True)
+    is_used = Column(Boolean, nullable=False, default=False, server_default=sa.false())
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    used_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, unique=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    used_at = Column(DateTime(timezone=True), nullable=True)

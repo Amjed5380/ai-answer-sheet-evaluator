@@ -2,16 +2,27 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   BookOpen,
+  Check,
   ChevronRight,
+  Copy,
   FileText,
   FolderPlus,
+  KeyRound,
   Layers,
   Loader2,
   Plus,
+  ShieldCheck,
   Trash2,
   Users,
 } from 'lucide-react';
-import { createBasket, deleteBasket, listBaskets } from '../services/api';
+import {
+  createBasket,
+  createTeacherAccessCode,
+  deleteBasket,
+  deleteTeacherAccessCode,
+  listBaskets,
+  listTeacherAccessCodes,
+} from '../services/api';
 
 export default function TeacherDashboard({ onSelectBasket }) {
   const [baskets, setBaskets] = useState([]);
@@ -24,6 +35,15 @@ export default function TeacherDashboard({ onSelectBasket }) {
   const [subject, setSubject] = useState('');
   const [className, setClassName] = useState('');
   const [creating, setCreating] = useState(false);
+
+  // Teacher Unique IDs management state
+  const [showTeacherIds, setShowTeacherIds] = useState(false);
+  const [teacherCodes, setTeacherCodes] = useState([]);
+  const [loadingCodes, setLoadingCodes] = useState(false);
+  const [customTeacherCode, setCustomTeacherCode] = useState('');
+  const [teacherCodeLabel, setTeacherCodeLabel] = useState('');
+  const [creatingCode, setCreatingCode] = useState(false);
+  const [copiedCodeId, setCopiedCodeId] = useState(null);
 
   const loadBaskets = async () => {
     setLoading(true);
@@ -41,6 +61,64 @@ export default function TeacherDashboard({ onSelectBasket }) {
   useEffect(() => {
     loadBaskets();
   }, []);
+
+  const loadTeacherCodes = async () => {
+    setLoadingCodes(true);
+    try {
+      const data = await listTeacherAccessCodes();
+      setTeacherCodes(data);
+    } catch (err) {
+      setError(err.message || 'Failed to load Teacher Unique IDs.');
+    } finally {
+      setLoadingCodes(false);
+    }
+  };
+
+  const handleToggleTeacherIds = () => {
+    const next = !showTeacherIds;
+    setShowTeacherIds(next);
+    if (next) {
+      loadTeacherCodes();
+    }
+  };
+
+  const handleCreateTeacherCode = async (e) => {
+    e.preventDefault();
+    setCreatingCode(true);
+    setError('');
+    try {
+      const created = await createTeacherAccessCode({
+        code: customTeacherCode,
+        label: teacherCodeLabel,
+      });
+      setTeacherCodes((prev) => [created, ...prev]);
+      setCustomTeacherCode('');
+      setTeacherCodeLabel('');
+    } catch (err) {
+      setError(err.message || 'Failed to create Teacher Unique ID.');
+    } finally {
+      setCreatingCode(false);
+    }
+  };
+
+  const handleDeleteTeacherCode = async (codeObj) => {
+    try {
+      await deleteTeacherAccessCode(codeObj.id);
+      setTeacherCodes((prev) => prev.filter((c) => c.id !== codeObj.id));
+    } catch (err) {
+      setError(err.message || 'Failed to revoke Teacher Unique ID.');
+    }
+  };
+
+  const handleCopyCode = async (codeObj) => {
+    try {
+      await navigator.clipboard.writeText(codeObj.code);
+      setCopiedCodeId(codeObj.id);
+      setTimeout(() => setCopiedCodeId(null), 1500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   const handleCreate = async (e) => {
     e.preventDefault();
@@ -86,14 +164,24 @@ export default function TeacherDashboard({ onSelectBasket }) {
             Create exams, upload marking schemes &amp; notes, and grade handwritten student PDFs.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setShowCreateForm((v) => !v)}
-          className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#800020] px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-[#66001a]"
-        >
-          <Plus className="h-4 w-4" />
-          {showCreateForm ? 'Cancel' : 'Create New Exam'}
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={handleToggleTeacherIds}
+            className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 shadow-xs transition hover:bg-slate-50"
+          >
+            <KeyRound className="h-4 w-4 text-[#800020]" />
+            {showTeacherIds ? 'Hide Teacher IDs' : 'Manage Teacher IDs'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowCreateForm((v) => !v)}
+            className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#800020] px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-[#66001a]"
+          >
+            <Plus className="h-4 w-4" />
+            {showCreateForm ? 'Cancel' : 'Create New Exam'}
+          </button>
+        </div>
       </div>
 
       {/* Stats Strip */}
@@ -141,6 +229,140 @@ export default function TeacherDashboard({ onSelectBasket }) {
         <div className="mt-6 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
           <AlertCircle className="h-4 w-4 shrink-0" />
           <span>{error}</span>
+        </div>
+      )}
+
+      {/* Teacher Unique IDs Management Panel */}
+      {showTeacherIds && (
+        <div className="mt-6 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-4">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-5 w-5 text-[#800020]" />
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Unified Teacher Registration Code
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Teachers must enter an active code from this database table when creating a Teacher account. Students cannot register as teachers without it.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <form onSubmit={handleCreateTeacherCode} className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div>
+              <label className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600">
+                Custom Teacher ID (optional)
+              </label>
+              <input
+                type="text"
+                minLength={4}
+                maxLength={64}
+                value={customTeacherCode}
+                onChange={(e) => setCustomTeacherCode(e.target.value.toUpperCase())}
+                placeholder="Leave blank to auto-generate"
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-sm uppercase focus:border-[#800020] focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600">
+                Label / Faculty Name (optional)
+              </label>
+              <input
+                type="text"
+                maxLength={255}
+                value={teacherCodeLabel}
+                onChange={(e) => setTeacherCodeLabel(e.target.value)}
+                placeholder="e.g., Prof. Nair - Java"
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#800020] focus:outline-none"
+              />
+            </div>
+            <div className="flex items-end">
+              <button
+                type="submit"
+                disabled={creatingCode}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#800020] px-4 py-2 text-sm font-semibold text-white transition hover:bg-[#66001a] disabled:opacity-60"
+              >
+                {creatingCode ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+                Generate Teacher ID
+              </button>
+            </div>
+          </form>
+
+          <div className="mt-4 overflow-hidden rounded-xl border border-slate-200">
+            {loadingCodes ? (
+              <div className="flex items-center justify-center py-6 text-xs text-slate-500">
+                <Loader2 className="mr-2 h-4 w-4 animate-spin text-[#800020]" />
+                Loading Teacher Unique IDs...
+              </div>
+            ) : teacherCodes.length === 0 ? (
+              <div className="py-6 text-center text-xs text-slate-500">
+                No Teacher Unique IDs generated yet.
+              </div>
+            ) : (
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 font-semibold uppercase tracking-wider text-slate-500">
+                  <tr>
+                    <th className="px-4 py-2.5">Teacher Unique ID</th>
+                    <th className="px-4 py-2.5">Label</th>
+                    <th className="px-4 py-2.5">Status</th>
+                    <th className="px-4 py-2.5 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {teacherCodes.map((item) => (
+                    <tr key={item.id}>
+                      <td className="px-4 py-2.5 font-mono font-semibold text-slate-900">
+                        {item.code}
+                      </td>
+                      <td className="px-4 py-2.5 text-slate-600">{item.label || '—'}</td>
+                      <td className="px-4 py-2.5">
+                        {!item.is_used ? (
+                          <span className="inline-flex rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">
+                            Active (Reusable)
+                          </span>
+                        ) : (
+                          <span className="inline-flex rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
+                            Archived
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 text-right">
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyCode(item)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                          >
+                            {copiedCodeId === item.id ? (
+                              <>
+                                <Check className="h-3 w-3 text-emerald-600" />
+                                Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" />
+                                Copy
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteTeacherCode(item)}
+                            title="Remove Teacher Code"
+                            className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            Remove
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
         </div>
       )}
 

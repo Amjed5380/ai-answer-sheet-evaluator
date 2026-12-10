@@ -379,6 +379,7 @@ class UserRegisterRequest(BaseModel):
     name: str = Field(..., min_length=2, max_length=255)
     password: str = Field(..., min_length=6, max_length=72)
     role: Literal["teacher", "student"] = Field(default="student")
+    teacher_unique_id: Optional[str] = Field(default=None, max_length=64)
 
     @field_validator("email")
     @classmethod
@@ -392,6 +393,14 @@ class UserRegisterRequest(BaseModel):
         if len(cleaned) < 2:
             raise ValueError("Name must be at least 2 characters.")
         return cleaned
+
+    @field_validator("teacher_unique_id")
+    @classmethod
+    def normalize_teacher_id_register(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip().upper()
+        return cleaned or None
 
 
 class UserLoginRequest(BaseModel):
@@ -411,6 +420,7 @@ class UserResponse(BaseModel):
     email: str
     name: str
     role: str
+    teacher_unique_id: Optional[str] = None
     created_at: Optional[datetime] = None
 
 
@@ -418,6 +428,46 @@ class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: UserResponse
+
+
+class TeacherAccessCodeCreateRequest(BaseModel):
+    code: Optional[str] = Field(default=None, min_length=4, max_length=64)
+    label: Optional[str] = Field(default=None, max_length=255)
+
+    @field_validator("code")
+    @classmethod
+    def normalize_code(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip().upper()
+        if not cleaned:
+            return None
+        if len(cleaned) < 4:
+            raise ValueError("Teacher Unique ID must be at least 4 characters.")
+        if any(ch.isspace() for ch in cleaned):
+            raise ValueError("Teacher Unique ID cannot contain spaces.")
+        return cleaned
+
+    @field_validator("label")
+    @classmethod
+    def clean_label(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned or None
+
+
+class TeacherAccessCodeResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    code: str
+    label: Optional[str] = None
+    is_used: bool
+    created_by: Optional[int] = None
+    used_by: Optional[int] = None
+    created_at: Optional[datetime] = None
+    used_at: Optional[datetime] = None
 
 
 # ------------------------------------------------------------------------------

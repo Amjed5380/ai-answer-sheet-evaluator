@@ -69,6 +69,7 @@ export default function Navbar({ user, activeMode, onSwitchMode, onLogout }) {
                 <p className="text-xs font-semibold leading-none text-slate-800">{user.name}</p>
                 <p className="mt-0.5 text-[11px] uppercase tracking-wider text-slate-500">
                   {user.role}
+                  {user.role === 'teacher' && user.teacher_unique_id ? ` • ${user.teacher_unique_id}` : ''}
                 </p>
               </div>
               <button

@@ -884,3 +884,118 @@ class LLMProvider:
                 raise RuntimeError(
                     f"Text generation failed on primary ('{primary}') and fallback ('{fallback}'): {fallback_error}"
                 ) from fallback_error
+
+    def _stream_single_model_text(
+        self,
+        model: str,
+        messages: list,
+        temperature: float = 0.0,
+    ) -> Iterator[Dict[str, Any]]:
+        """Stream plain-text content deltas from a single OpenRouter model."""
+        chunks: list[str] = []
+        for _reasoning_delta, content_delta in self._stream_completions_with_retry(
+            model=model,
+            messages=messages,
+            temperature=temperature,
+        ):
+            if content_delta:
+                chunks.append(content_delta)
+                yield {"event": "delta", "delta": content_delta}
+
+        full_text = "".join(chunks)
+        if not full_text.strip():
+            raise RuntimeError(f"Streamed model '{model}' returned an empty text response.")
+        yield {"event": "_model_result", "text": full_text}
+
+    def stream_text(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        model: Optional[str] = None,
+        fallback_model: Optional[str] = None,
+        temperature: float = 0.0,
+    ) -> Iterator[Dict[str, Any]]:
+        """
+        Stream plain-text generation events ('delta', optional 'reset', final 'result')
+        with automatic model fallback on eligible failures.
+        """
+        if not prompt or not prompt.strip():
+            raise ValueError("Prompt cannot be empty.")
+
+        primary = model or settings.get_llm_model()
+        fallback = fallback_model or settings.get_llm_fallback_model()
+        start_time = time.time()
+
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+
+        emitted_any = False
+        try:
+            final_text = ""
+            for ev in self._stream_single_model_text(
+                model=primary,
+                messages=messages,
+                temperature=temperature,
+            ):
+                if ev["event"] == "_model_result":
+                    final_text = ev["text"]
+                else:
+                    emitted_any = True
+                    yield ev
+
+            duration = round(time.time() - start_time, 3)
+            self.last_metadata = LLMExecutionMetadata(
+                primary_model=primary,
+                fallback_model=fallback,
+                model_used=primary,
+                fallback_activated=False,
+                fallback_reason=None,
+                attempts=1,
+                duration_seconds=duration,
+                status="success",
+            )
+            yield {"event": "result", "text": final_text, "metadata": self.last_metadata}
+
+        except Exception as primary_error:
+            is_eligible, error_cat = self._is_eligible_for_fallback(primary_error)
+            if not is_eligible or not self.fallback_enabled or not fallback or fallback == primary:
+                raise primary_error
+
+            fallback_reason = f"{error_cat}: {str(primary_error)}"
+            logger.warning(
+                f"Primary model '{primary}' failed streamed text generation ({fallback_reason}). "
+                f"Activating fallback model '{fallback}'..."
+            )
+            if emitted_any:
+                yield {"event": "reset"}
+
+            try:
+                final_text = ""
+                for ev in self._stream_single_model_text(
+                    model=fallback,
+                    messages=messages,
+                    temperature=temperature,
+                ):
+                    if ev["event"] == "_model_result":
+                        final_text = ev["text"]
+                    else:
+                        yield ev
+
+                duration = round(time.time() - start_time, 3)
+                self.last_metadata = LLMExecutionMetadata(
+                    primary_model=primary,
+                    fallback_model=fallback,
+                    model_used=fallback,
+                    fallback_activated=True,
+                    fallback_reason=fallback_reason,
+                    attempts=2,
+                    duration_seconds=duration,
+                    status="fallback_success",
+                )
+                yield {"event": "result", "text": final_text, "metadata": self.last_metadata}
+            except Exception as fallback_error:
+                raise RuntimeError(
+                    f"Text generation failed on primary ('{primary}') and fallback ('{fallback}'): {fallback_error}"
+                ) from fallback_error

@@ -12,6 +12,7 @@ import {
   Search,
   ShieldCheck,
   TrendingUp,
+  X,
 } from 'lucide-react';
 import ExamTutorChat from '../components/ExamTutorChat';
 import PDFViewer from '../components/PDFViewer';
@@ -36,9 +37,9 @@ export default function StudentResultPage({ sheetId, onBack }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  // Mobile/stacked tab: 'evaluation' | 'pdf' | 'tutor'
+  // Mobile/stacked tab: 'evaluation' | 'pdf'
   const [mobileTab, setMobileTab] = useState('evaluation');
-  // Desktop right-side mode or tutor drawer: 'evaluation' | 'tutor'
+  // Floating bottom-right ExamBuddy chat drawer
   const [tutorOpen, setTutorOpen] = useState(false);
   const [tutorQuestionLabel, setTutorQuestionLabel] = useState(null);
   const [questionFilter, setQuestionFilter] = useState('');
@@ -95,7 +96,6 @@ export default function StudentResultPage({ sheetId, onBack }) {
   const handleAskTutor = (qLabel = null) => {
     setTutorQuestionLabel(qLabel);
     setTutorOpen(true);
-    setMobileTab('tutor');
   };
 
   const filteredQuestions = useMemo(() => {
@@ -140,7 +140,7 @@ export default function StudentResultPage({ sheetId, onBack }) {
   const pct = Math.min(100, Math.max(0, Number(exam.percentage || 0)));
 
   return (
-    <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
+    <div className="mx-auto max-w-7xl px-4 py-6 pb-24 sm:px-6">
       {/* Top Navigation */}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <button
@@ -150,19 +150,6 @@ export default function StudentResultPage({ sheetId, onBack }) {
         >
           <ArrowLeft className="h-4 w-4" />
           Back to Student Dashboard
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            setTutorQuestionLabel(null);
-            setTutorOpen((v) => !v);
-            if (!tutorOpen) setMobileTab('tutor');
-          }}
-          className="inline-flex items-center gap-2 rounded-xl bg-[#800020] px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-[#66001a]"
-        >
-          <Bot className="h-4 w-4" />
-          {tutorOpen ? 'Hide AI Tutor' : 'Open Exam AI Tutor'}
         </button>
       </div>
 
@@ -349,18 +336,6 @@ export default function StudentResultPage({ sheetId, onBack }) {
         >
           Original PDF
         </button>
-        <button
-          type="button"
-          onClick={() => {
-            setTutorOpen(true);
-            setMobileTab('tutor');
-          }}
-          className={`flex-1 rounded-lg py-2 text-xs font-semibold transition ${
-            mobileTab === 'tutor' ? 'bg-[#800020] text-white' : 'text-slate-600'
-          }`}
-        >
-          AI Tutor
-        </button>
       </div>
 
       {/* Main Side-by-Side Workspace (Desktop: PDF Left + Evaluation/Tutor Right) */}
@@ -395,77 +370,91 @@ export default function StudentResultPage({ sheetId, onBack }) {
           </div>
         </div>
 
-        {/* RIGHT COLUMN: Question-Wise Evaluation OR AI Tutor */}
+        {/* RIGHT COLUMN: Question-Wise Evaluation */}
         <div
           className={`lg:col-span-7 ${
-            mobileTab === 'evaluation' || mobileTab === 'tutor' ? 'block' : 'hidden lg:block'
+            mobileTab === 'evaluation' ? 'block' : 'hidden lg:block'
           }`}
         >
-          {/* Desktop switcher between Evaluation & AI Tutor */}
+          {/* Desktop Evaluation Header & Filter */}
           <div className="mb-4 hidden items-center justify-between rounded-2xl border border-slate-200 bg-white px-4 py-2.5 shadow-xs lg:flex">
-            <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1">
-              <button
-                type="button"
-                onClick={() => setTutorOpen(false)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
-                  !tutorOpen ? 'bg-white text-[#800020] shadow-xs' : 'text-slate-600'
-                }`}
-              >
-                <Award className="h-3.5 w-3.5" />
-                Question-Wise Evaluation ({exam.questions.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setTutorOpen(true)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
-                  tutorOpen ? 'bg-white text-[#800020] shadow-xs' : 'text-slate-600'
-                }`}
-              >
-                <Bot className="h-3.5 w-3.5" />
-                Exam AI Tutor
-              </button>
+            <div className="inline-flex items-center gap-1.5 px-1.5 py-1 text-xs font-semibold text-[#800020]">
+              <Award className="h-3.5 w-3.5" />
+              Question-Wise Evaluation ({exam.questions.length})
             </div>
 
-            {!tutorOpen && (
-              <div className="relative w-56">
-                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
-                <input
-                  type="text"
-                  value={questionFilter}
-                  onChange={(e) => setQuestionFilter(e.target.value)}
-                  placeholder="Filter question or feedback..."
-                  className="w-full rounded-lg border border-slate-200 py-1.5 pl-8 pr-2.5 text-xs focus:border-[#800020] focus:outline-none"
-                />
-              </div>
-            )}
+            <div className="relative w-56">
+              <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+              <input
+                type="text"
+                value={questionFilter}
+                onChange={(e) => setQuestionFilter(e.target.value)}
+                placeholder="Filter question or feedback..."
+                className="w-full rounded-lg border border-slate-200 py-1.5 pl-8 pr-2.5 text-xs focus:border-[#800020] focus:outline-none"
+              />
+            </div>
           </div>
 
-          {/* Tutor View */}
-          {(tutorOpen || mobileTab === 'tutor') && (mobileTab !== 'evaluation' || tutorOpen) ? (
+          <div className="space-y-4">
+            {filteredQuestions.length === 0 ? (
+              <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+                No questions matched your filter.
+              </div>
+            ) : (
+              filteredQuestions.map((q) => (
+                <StudentQuestionEvaluationCard
+                  key={q.evaluation_id}
+                  question={q}
+                  onAskTutor={handleAskTutor}
+                />
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Bottom-Right Floating ExamBuddy Chatbot */}
+      <div className="fixed bottom-6 right-6 z-50 flex flex-col items-end gap-3">
+        {tutorOpen && (
+          <div className="w-[calc(100vw-2rem)] sm:w-[480px] md:w-[520px]">
             <ExamTutorChat
               sheetId={sheetId}
               examName={exam.exam_name}
               focusedQuestionLabel={tutorQuestionLabel}
               onClearFocusedQuestion={() => setTutorQuestionLabel(null)}
+              onClose={() => setTutorOpen(false)}
+              isFloating
             />
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={() => {
+            if (!tutorOpen) setTutorQuestionLabel(null);
+            setTutorOpen((v) => !v);
+          }}
+          title={tutorOpen ? 'Close ExamBuddy' : 'Open ExamBuddy'}
+          aria-label={tutorOpen ? 'Close ExamBuddy' : 'Open ExamBuddy'}
+          className="flex h-16 w-16 flex-col items-center justify-center rounded-full bg-[#800020] text-white shadow-xl ring-4 ring-[#800020]/15 transition hover:scale-105 hover:bg-[#66001a] focus:outline-none focus:ring-[#800020]/30"
+        >
+          {tutorOpen ? (
+            <X className="h-6 w-6" />
           ) : (
-            <div className="space-y-4">
-              {filteredQuestions.length === 0 ? (
-                <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
-                  No questions matched your filter.
-                </div>
-              ) : (
-                filteredQuestions.map((q) => (
-                  <StudentQuestionEvaluationCard
-                    key={q.evaluation_id}
-                    question={q}
-                    onAskTutor={handleAskTutor}
-                  />
-                ))
-              )}
-            </div>
+            <>
+              <span className="relative inline-flex items-center justify-center">
+                <Bot className="h-5 w-5" />
+                <span className="absolute -right-1.5 -top-1 flex h-3 w-3 items-center justify-center">
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                  <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400 shadow-[0_0_8px_2px_rgba(52,211,153,0.9)] ring-2 ring-[#800020]" />
+                </span>
+              </span>
+              <span className="mt-0.5 text-[9px] font-bold leading-none tracking-tight">
+                ExamBuddy
+              </span>
+            </>
           )}
-        </div>
+        </button>
       </div>
     </div>
   );

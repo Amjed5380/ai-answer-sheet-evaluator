@@ -228,21 +228,22 @@ class TutorRetrievalService:
             except Exception as e:
                 logger.debug(f"Exact reference lookup failed for basket={basket_id}, q={q_no}: {e}")
 
-        # 2. Semantic similarity search across basket reference materials (lecture notes, rubrics, keys)
-        try:
-            sim_hits = vs.query_similar(
-                VectorStore.COLLECTION_REFERENCE_CHUNKS,
-                query_text=message[:600],
-                n_results=4,
-                where={"basket_id": basket_id},
-            )
-            for item in sim_hits:
-                cid = str(item.get("id") or "")
-                if cid and cid not in seen_ids:
-                    seen_ids.add(cid)
-                    collected.append(item)
-        except Exception as e:
-            logger.debug(f"Semantic reference query skipped for basket={basket_id}: {e}")
+        # 2. Semantic similarity search across basket reference materials when needed
+        if len(collected) < 3:
+            try:
+                sim_hits = vs.query_similar(
+                    VectorStore.COLLECTION_REFERENCE_CHUNKS,
+                    query_text=message[:600],
+                    n_results=3,
+                    where={"basket_id": basket_id},
+                )
+                for item in sim_hits:
+                    cid = str(item.get("id") or "")
+                    if cid and cid not in seen_ids:
+                        seen_ids.add(cid)
+                        collected.append(item)
+            except Exception as e:
+                logger.debug(f"Semantic reference query skipped for basket={basket_id}: {e}")
 
         citations: List[TutorSourceCitation] = []
         doc_type_labels = {
