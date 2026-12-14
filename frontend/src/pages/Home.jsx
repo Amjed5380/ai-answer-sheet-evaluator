@@ -6,9 +6,6 @@ import {
   Trash2,
   AlertTriangle,
   Layers,
-  Code,
-  ShieldCheck,
-  CheckCircle2,
 } from 'lucide-react';
 import PDFUploader from '../components/PDFUploader';
 import PDFViewer from '../components/PDFViewer';

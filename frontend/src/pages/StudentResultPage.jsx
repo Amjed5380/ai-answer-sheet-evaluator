@@ -112,7 +112,7 @@ export default function StudentResultPage({ sheetId, onBack }) {
 
   if (loading) {
     return (
-      <div className="mx-auto max-w-7xl px-4 py-16 text-center text-slate-500">
+      <div className="w-full px-4 py-16 text-center text-slate-500 sm:px-6 lg:px-8">
         <Loader2 className="mx-auto h-6 w-6 animate-spin text-[#800020]" />
         <p className="mt-2 text-sm">Loading your examination results and answer sheet...</p>
       </div>
@@ -121,7 +121,7 @@ export default function StudentResultPage({ sheetId, onBack }) {
 
   if (!exam) {
     return (
-      <div className="mx-auto max-w-7xl px-4 py-10">
+      <div className="w-full px-4 py-10 sm:px-6 lg:px-8">
         <button
           type="button"
           onClick={onBack}
@@ -140,19 +140,7 @@ export default function StudentResultPage({ sheetId, onBack }) {
   const pct = Math.min(100, Math.max(0, Number(exam.percentage || 0)));
 
   return (
-    <div className="mx-auto max-w-7xl px-4 py-6 pb-24 sm:px-6">
-      {/* Top Navigation */}
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <button
-          type="button"
-          onClick={onBack}
-          className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-[#800020]"
-        >
-          <ArrowLeft className="h-4 w-4" />
-          Back to Student Dashboard
-        </button>
-      </div>
-
+    <div className="w-full px-4 py-6 pb-24 sm:px-6 lg:px-8">
       {/* Section A: Overall Performance Summary */}
       <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
         <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
@@ -416,7 +404,7 @@ export default function StudentResultPage({ sheetId, onBack }) {
       {/* Bottom-Right Floating ExamBuddy Chatbot */}
       <div className="fixed bottom-6 right-6 z-50 flex flex-col items-end gap-3">
         {tutorOpen && (
-          <div className="w-[calc(100vw-2rem)] sm:w-[480px] md:w-[520px]">
+          <div className="w-[calc(100vw-2rem)] sm:w-[560px] md:w-[620px] lg:w-[660px]">
             <ExamTutorChat
               sheetId={sheetId}
               examName={exam.exam_name}
@@ -436,20 +424,20 @@ export default function StudentResultPage({ sheetId, onBack }) {
           }}
           title={tutorOpen ? 'Close ExamBuddy' : 'Open ExamBuddy'}
           aria-label={tutorOpen ? 'Close ExamBuddy' : 'Open ExamBuddy'}
-          className="flex h-16 w-16 flex-col items-center justify-center rounded-full bg-[#800020] text-white shadow-xl ring-4 ring-[#800020]/15 transition hover:scale-105 hover:bg-[#66001a] focus:outline-none focus:ring-[#800020]/30"
+          className="flex h-20 w-20 flex-col items-center justify-center rounded-full bg-[#800020] text-white shadow-xl ring-4 ring-[#800020]/15 transition hover:scale-105 hover:bg-[#66001a] focus:outline-none focus:ring-[#800020]/30"
         >
           {tutorOpen ? (
-            <X className="h-6 w-6" />
+            <X className="h-7 w-7" />
           ) : (
             <>
               <span className="relative inline-flex items-center justify-center">
-                <Bot className="h-5 w-5" />
-                <span className="absolute -right-1.5 -top-1 flex h-3 w-3 items-center justify-center">
+                <Bot className="h-7 w-7" />
+                <span className="absolute -right-1.5 -top-1 flex h-3.5 w-3.5 items-center justify-center">
                   <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-                  <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400 shadow-[0_0_8px_2px_rgba(52,211,153,0.9)] ring-2 ring-[#800020]" />
+                  <span className="relative inline-flex h-3 w-3 rounded-full bg-emerald-400 shadow-[0_0_8px_2px_rgba(52,211,153,0.9)] ring-2 ring-[#800020]" />
                 </span>
               </span>
-              <span className="mt-0.5 text-[9px] font-bold leading-none tracking-tight">
+              <span className="mt-1 text-[11px] font-bold leading-none tracking-tight">
                 ExamBuddy
               </span>
             </>

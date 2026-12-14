@@ -614,3 +614,173 @@ def test_llm_stream_json_hides_raw_deltas_when_disabled():
     assert "status" in types
     assert types[-1] == "result"
     assert events[-1]["result"].marks == 4.0
+
+
+def test_llm_generate_json_falls_back_to_gemini_on_daily_quota():
+    """OpenRouter free-models-per-day 429 skips retries and OpenRouter fallback, falling back directly to Gemini."""
+    provider = LLMProvider(
+        api_key="mock_key",
+        max_retries=2,
+        base_delay=0.01,
+        gemini_api_key="mock_gemini_key",
+        gemini_model="gemini-3.5-flash-lite",
+        gemini_fallback_enabled=True,
+    )
+    daily_429 = RateLimitError(
+        message="Rate limit exceeded: free-models-per-day",
+        response=MagicMock(status_code=429),
+        body=None,
+    )
+    mock_gemini_client = MagicMock()
+    mock_gemini_client.models.generate_content.return_value = MagicMock(
+        text='{"marks": 4.5, "feedback": "Graded by Gemini fallback"}'
+    )
+    provider._gemini_client = mock_gemini_client
+
+    with patch.object(provider.client.chat.completions, "create", side_effect=daily_429) as mock_or:
+        res = provider.generate_json(
+            prompt="Grade answer",
+            schema=DummyRubric,
+            model="nvidia/nemotron-3.5-lightning:free",
+            fallback_model="google/gemma-4-31b-it:free",
+        )
+
+    assert mock_or.call_count == 1
+    assert mock_gemini_client.models.generate_content.call_count == 1
+    assert res.marks == 4.5
+    assert res.feedback == "Graded by Gemini fallback"
+    assert provider.last_metadata.status == "fallback_success"
+    assert provider.last_metadata.fallback_activated is True
+    assert provider.last_metadata.model_used == "gemini-3.5-flash-lite"
+
+
+def test_llm_stream_json_falls_back_to_gemini_after_openrouter_fallback_fails():
+    """Streamed evaluation falls back to Gemini if both primary and OpenRouter fallback fail."""
+    provider = LLMProvider(
+        api_key="mock_key",
+        max_retries=0,
+        base_delay=0.01,
+        gemini_api_key="mock_gemini_key",
+        gemini_model="gemini-3.5-flash-lite",
+        gemini_fallback_enabled=True,
+    )
+    err_500 = InternalServerError(message="Primary down", response=MagicMock(status_code=500), body=None)
+    err_429 = RateLimitError(message="Fallback busy", response=MagicMock(status_code=429), body=None)
+
+    mock_gemini_client = MagicMock()
+    mock_gemini_client.models.generate_content.return_value = MagicMock(
+        text='{"marks": 3.5, "feedback": "Gemini stream fallback"}'
+    )
+    provider._gemini_client = mock_gemini_client
+
+    with patch.object(provider.client.chat.completions, "create", side_effect=[err_500, err_429]) as mock_or:
+        events = list(
+            provider.stream_json_with_metadata(
+                prompt="Grade Q2",
+                schema=DummyRubric,
+                model="nvidia/nemotron-3.5-lightning:free",
+                fallback_model="google/gemma-4-31b-it:free",
+            )
+        )
+
+    assert mock_or.call_count == 2
+    assert mock_gemini_client.models.generate_content.call_count == 1
+    fallback_events = [e for e in events if e["event"] == "fallback"]
+    assert len(fallback_events) == 2
+    assert fallback_events[-1]["fallback_model"] == "gemini-3.5-flash-lite"
+    assert events[-1]["event"] == "result"
+    assert events[-1]["result"].marks == 3.5
+    assert events[-1]["metadata"].model_used == "gemini-3.5-flash-lite"
+
+
+def test_llm_generate_text_and_stream_text_fallback_to_gemini():
+    """generate_text and stream_text fall back to Gemini on OpenRouter 429 daily limit."""
+    provider = LLMProvider(
+        api_key="mock_key",
+        max_retries=2,
+        base_delay=0.01,
+        gemini_api_key="mock_gemini_key",
+        gemini_model="gemini-3.5-flash-lite",
+        gemini_fallback_enabled=True,
+    )
+    daily_429 = RateLimitError(
+        message="Rate limit exceeded: free-models-per-day",
+        response=MagicMock(status_code=429),
+        body=None,
+    )
+    mock_gemini_client = MagicMock()
+    mock_gemini_client.models.generate_content.return_value = MagicMock(text="Answer from Gemini.")
+    mock_gemini_client.models.generate_content_stream.return_value = iter(
+        [MagicMock(text="Streamed "), MagicMock(text="from Gemini.")]
+    )
+    provider._gemini_client = mock_gemini_client
+
+    with patch.object(provider.client.chat.completions, "create", side_effect=daily_429):
+        text = provider.generate_text(
+            prompt="Explain marks",
+            model="nvidia/nemotron-3.5-lightning:free",
+            fallback_model="google/gemma-4-31b-it:free",
+        )
+    assert text == "Answer from Gemini."
+    assert provider.last_metadata.status == "fallback_success"
+    assert provider.last_metadata.model_used == "gemini-3.5-flash-lite"
+
+    with patch.object(provider.client.chat.completions, "create", side_effect=daily_429):
+        events = list(
+            provider.stream_text(
+                prompt="Explain marks",
+                model="nvidia/nemotron-3.5-lightning:free",
+                fallback_model="google/gemma-4-31b-it:free",
+            )
+        )
+    delta_events = [e for e in events if e["event"] == "delta"]
+    assert [e["delta"] for e in delta_events] == ["Streamed ", "from Gemini."]
+    assert events[-1]["event"] == "result"
+    assert events[-1]["text"] == "Streamed from Gemini."
+    assert events[-1]["metadata"].model_used == "gemini-3.5-flash-lite"
+
+
+def test_llm_fail_fast_401_does_not_trigger_gemini_fallback():
+    """401 authentication errors abort immediately without calling Gemini fallback."""
+    provider = LLMProvider(
+        api_key="mock_key",
+        max_retries=1,
+        base_delay=0.01,
+        gemini_api_key="mock_gemini_key",
+        gemini_model="gemini-3.5-flash-lite",
+        gemini_fallback_enabled=True,
+    )
+    auth_err = AuthenticationError(message="Invalid key", response=MagicMock(status_code=401), body=None)
+    mock_gemini_client = MagicMock()
+    provider._gemini_client = mock_gemini_client
+
+    with patch.object(provider.client.chat.completions, "create", side_effect=auth_err):
+        with pytest.raises(AuthenticationError, match="Invalid key"):
+            provider.generate_json(
+                prompt="Grade Q5",
+                schema=DummyRubric,
+                model="nvidia/nemotron-3.5-lightning:free",
+                fallback_model="google/gemma-4-31b-it:free",
+            )
+
+    assert mock_gemini_client.models.generate_content.call_count == 0
+
+
+def test_embedding_daily_quota_fails_fast_without_retry(tmp_path):
+    """OpenRouter free-models-per-day 429 fails fast on attempt 1 without exponential-backoff sleeps."""
+    provider = EmbeddingProvider(
+        api_key="mock_key",
+        embedding_dim=4,
+        cache_dir=tmp_path,
+        max_retries=5,
+        base_delay=5.0,
+    )
+    daily_429 = RateLimitError(
+        message="Rate limit exceeded: free-models-per-day",
+        response=MagicMock(status_code=429),
+        body=None,
+    )
+    with patch.object(provider.client.embeddings, "create", side_effect=daily_429) as mock_embed:
+        with pytest.raises(RateLimitError, match="free-models-per-day"):
+            provider.embed_query("test query")
+    assert mock_embed.call_count == 1

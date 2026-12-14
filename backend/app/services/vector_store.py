@@ -4,7 +4,6 @@ import chromadb
 from chromadb.api.types import EmbeddingFunction, Documents, Embeddings
 from app.config import settings
 from app.services.embedding_provider import EmbeddingProvider
-from app.utils.logging_config import logger
 
 
 class ChromaEmbeddingFunction(EmbeddingFunction):
@@ -115,6 +114,57 @@ class VectorStore:
         )
         return chunk_ids
 
+    def query_similar_batch(
+        self,
+        collection_name: str,
+        query_texts: List[str],
+        n_results: int = 5,
+        where: Optional[Dict[str, Any]] = None,
+    ) -> List[List[Dict[str, Any]]]:
+        """
+        Batch similarity search across multiple queries using one batched embedding lookup
+        and one local Chroma query call.
+        """
+        if not query_texts:
+            return []
+
+        collection = self.get_collection(collection_name)
+        if hasattr(self.embedding_provider, "embed_queries"):
+            query_vecs = self.embedding_provider.embed_queries(query_texts)
+        else:
+            query_vecs = [self.embedding_provider.embed_query(qt) for qt in query_texts]
+
+        kwargs: Dict[str, Any] = {
+            "query_embeddings": query_vecs,
+            "n_results": n_results,
+        }
+        formatted_where = self._format_where(where)
+        if formatted_where:
+            kwargs["where"] = formatted_where
+
+        results = collection.query(**kwargs)
+        all_items: List[List[Dict[str, Any]]] = []
+        ids_outer = results.get("ids") or []
+        docs_outer = results.get("documents") or []
+        metas_outer = results.get("metadatas") or []
+        dists_outer = results.get("distances") or []
+
+        for q_idx in range(len(query_texts)):
+            doc_ids = ids_outer[q_idx] if q_idx < len(ids_outer) else []
+            docs = docs_outer[q_idx] if q_idx < len(docs_outer) else [""] * len(doc_ids)
+            metas = metas_outer[q_idx] if q_idx < len(metas_outer) else [{}] * len(doc_ids)
+            distances = dists_outer[q_idx] if q_idx < len(dists_outer) else [0.0] * len(doc_ids)
+            all_items.append([
+                {
+                    "id": doc_ids[i],
+                    "text": docs[i],
+                    "metadata": metas[i],
+                    "distance": distances[i],
+                }
+                for i in range(len(doc_ids))
+            ])
+        return all_items
+
     def query_similar(
         self,
         collection_name: str,
@@ -126,36 +176,12 @@ class VectorStore:
         Similarity search using vector embeddings with optional metadata filtering.
         Returns a list of dicts with 'id', 'text', 'metadata', and 'distance'.
         """
-        collection = self.get_collection(collection_name)
-
-        # Pre-embed the query text through our embedding provider to ensure query prefix is applied
-        query_vec = self.embedding_provider.embed_query(query_text)
-
-        kwargs: Dict[str, Any] = {
-            "query_embeddings": [query_vec],
-            "n_results": n_results,
-        }
-        formatted_where = self._format_where(where)
-        if formatted_where:
-            kwargs["where"] = formatted_where
-
-        results = collection.query(**kwargs)
-
-        items = []
-        if results and results.get("ids") and len(results["ids"]) > 0:
-            doc_ids = results["ids"][0]
-            docs = results["documents"][0] if results.get("documents") else [""] * len(doc_ids)
-            metas = results["metadatas"][0] if results.get("metadatas") else [{}] * len(doc_ids)
-            distances = results["distances"][0] if results.get("distances") else [0.0] * len(doc_ids)
-
-            for i in range(len(doc_ids)):
-                items.append({
-                    "id": doc_ids[i],
-                    "text": docs[i],
-                    "metadata": metas[i],
-                    "distance": distances[i],
-                })
-        return items
+        return self.query_similar_batch(
+            collection_name=collection_name,
+            query_texts=[query_text],
+            n_results=n_results,
+            where=where,
+        )[0]
 
     def get_by_filter(
         self,

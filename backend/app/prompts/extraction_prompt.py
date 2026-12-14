@@ -1,9 +1,7 @@
 """
-Extraction prompt definitions and LangChain prompt templates for AI Answer Sheet Evaluator.
+Extraction prompt definitions for AI Answer Sheet Evaluator.
 Embeds the exact forensic exam-sheet transcriber instructions without alteration.
 """
-
-from langchain_core.prompts import PromptTemplate, ChatPromptTemplate, SystemMessagePromptTemplate, HumanMessagePromptTemplate
 
 # EXACT SYSTEM INSTRUCTION REQUIRED BY SECTION 8 (Must not be altered or shortened)
 EXACT_SYSTEM_INSTRUCTION = """You are a literal, forensic exam-sheet transcriber. Your sole job is to extract everything the student wrote and drew on the attached PDF answer sheet into structured JSON.
@@ -78,23 +76,3 @@ Inspect the attached high-resolution page image carefully and return ONLY the co
 1. List every drawn box/component in `components` (`id`: 'component_1', ..., exact student-written `label`, `position`, and `container_id` if enclosed inside an outer box).
 2. Trace EVERY visible arrow and connector line into `connections` with exact `source`, `target` component IDs, exact `direction` ('one_way', 'bidirectional', or 'undirected'), and `orientation` ('vertical', 'horizontal', 'diagonal').
 3. Summarize subject, containment, connections, and any student mistakes faithfully in `visual_description` without correcting errors using textbook knowledge."""
-
-def get_system_instruction() -> str:
-    """Returns the verbatim system instruction required by Phase 1 specification."""
-    return EXACT_SYSTEM_INSTRUCTION
-
-def get_combined_prompt() -> str:
-    """Returns full guidance combined with the exact system instruction."""
-    return f"{EXACT_SYSTEM_INSTRUCTION}\n\n{ADDITIONAL_EXTRACTION_GUIDELINES}"
-
-def get_langchain_prompt_template() -> ChatPromptTemplate:
-    """
-    Returns a LangChain ChatPromptTemplate configured with the exact forensic prompt.
-    Enables modular prompt composition and orchestration within LangChain.
-    """
-    system_message = SystemMessagePromptTemplate.from_template(EXACT_SYSTEM_INSTRUCTION)
-    human_message = HumanMessagePromptTemplate.from_template(
-        "{additional_guidelines}\n\n"
-        "Process the attached complete PDF answer sheet and return the full verbatim extraction with ordered content_blocks conforming strictly to the requested schema."
-    )
-    return ChatPromptTemplate.from_messages([system_message, human_message])

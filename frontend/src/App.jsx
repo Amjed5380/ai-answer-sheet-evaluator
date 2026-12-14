@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import Navbar from './components/Navbar';
 import AuthPage from './pages/AuthPage';
 import BasketDetail from './pages/BasketDetail';
@@ -13,16 +13,123 @@ import {
   getStoredToken,
   getStoredUser,
 } from './services/api';
+import { supabase } from './services/supabaseClient';
 import { EvaluationProvider } from './services/evaluationStore';
+
+function hasAuthCallbackHash() {
+  const hash = window.location.hash || '';
+  const search = window.location.search || '';
+  return (
+    hash.includes('access_token=') ||
+    hash.includes('type=recovery') ||
+    hash.includes('error=') ||
+    search.includes('code=')
+  );
+}
+
+function parseRouteFromHash(hash) {
+  if (!hash || !hash.startsWith('#/')) {
+    return { mode: 'portal', selectedBasketId: null, selectedSheetId: null };
+  }
+  const path = hash.slice(1); // '/exam/5/sheet/9'
+  if (path === '/extractor') {
+    return { mode: 'phase1', selectedBasketId: null, selectedSheetId: null };
+  }
+  const teacherSheetMatch = path.match(/^\/exam\/(\d+)\/sheet\/(\d+)$/);
+  if (teacherSheetMatch) {
+    return {
+      mode: 'portal',
+      selectedBasketId: Number(teacherSheetMatch[1]),
+      selectedSheetId: Number(teacherSheetMatch[2]),
+    };
+  }
+  const basketMatch = path.match(/^\/exam\/(\d+)$/);
+  if (basketMatch) {
+    return {
+      mode: 'portal',
+      selectedBasketId: Number(basketMatch[1]),
+      selectedSheetId: null,
+    };
+  }
+  const studentSheetMatch = path.match(/^\/student\/exam\/(\d+)$/);
+  if (studentSheetMatch) {
+    return {
+      mode: 'portal',
+      selectedBasketId: null,
+      selectedSheetId: Number(studentSheetMatch[1]),
+    };
+  }
+  const sheetOnlyMatch = path.match(/^\/sheet\/(\d+)$/);
+  if (sheetOnlyMatch) {
+    return {
+      mode: 'portal',
+      selectedBasketId: null,
+      selectedSheetId: Number(sheetOnlyMatch[1]),
+    };
+  }
+  return { mode: 'portal', selectedBasketId: null, selectedSheetId: null };
+}
+
+function buildHashForRoute(route, role) {
+  if (route.mode === 'phase1') return '#/extractor';
+  if (role === 'student' && route.selectedSheetId) {
+    return `#/student/exam/${route.selectedSheetId}`;
+  }
+  if (route.selectedBasketId && route.selectedSheetId) {
+    return `#/exam/${route.selectedBasketId}/sheet/${route.selectedSheetId}`;
+  }
+  if (route.selectedBasketId) {
+    return `#/exam/${route.selectedBasketId}`;
+  }
+  if (route.selectedSheetId) {
+    return `#/sheet/${route.selectedSheetId}`;
+  }
+  return '#/';
+}
 
 export default function App() {
   const [user, setUser] = useState(() => getStoredUser());
-  const [mode, setMode] = useState('portal'); // 'portal' | 'phase1'
-  const [selectedBasketId, setSelectedBasketId] = useState(null);
-  const [selectedSheetId, setSelectedSheetId] = useState(null);
+  const initialRoute = parseRouteFromHash(window.location.hash);
+  const [mode, setMode] = useState(initialRoute.mode);
+  const [selectedBasketId, setSelectedBasketId] = useState(initialRoute.selectedBasketId);
+  const [selectedSheetId, setSelectedSheetId] = useState(initialRoute.selectedSheetId);
 
-  // Verify stored JWT session on initial load
+  const applyRouteState = useCallback((route) => {
+    setMode(route.mode || 'portal');
+    setSelectedBasketId(route.selectedBasketId ?? null);
+    setSelectedSheetId(route.selectedSheetId ?? null);
+  }, []);
+
+  const navigateTo = useCallback(
+    (nextRoute, { replace = false, roleOverride = null } = {}) => {
+      const normalized = {
+        mode: nextRoute.mode || 'portal',
+        selectedBasketId: nextRoute.selectedBasketId ?? null,
+        selectedSheetId: nextRoute.selectedSheetId ?? null,
+      };
+      applyRouteState(normalized);
+
+      const targetHash = buildHashForRoute(normalized, roleOverride || user?.role);
+      if (window.location.hash !== targetHash) {
+        if (replace) {
+          window.history.replaceState({ appRoute: normalized }, '', targetHash);
+        } else {
+          window.history.pushState({ appRoute: normalized }, '', targetHash);
+        }
+      }
+    },
+    [applyRouteState, user?.role]
+  );
+
+  // Verify stored JWT session on initial load & initialize base history state
   useEffect(() => {
+    if (!hasAuthCallbackHash() && !window.location.hash.startsWith('#/')) {
+      const current = { mode, selectedBasketId, selectedSheetId };
+      if (user) {
+        window.history.replaceState({ appRoute: current }, '', buildHashForRoute(current, user.role));
+      }
+    }
+
     const token = getStoredToken();
     if (!token) return;
     fetchCurrentUser()
@@ -31,14 +138,32 @@ export default function App() {
         clearAuthSession();
         setUser(null);
       });
+    // Run once on mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Handle browser Back / Forward buttons cleanly inside the SPA
+  useEffect(() => {
+    const handlePopState = (event) => {
+      if (event.state?.appRoute) {
+        applyRouteState(event.state.appRoute);
+      } else if (window.location.hash.startsWith('#/')) {
+        applyRouteState(parseRouteFromHash(window.location.hash));
+      } else {
+        applyRouteState({ mode: 'portal', selectedBasketId: null, selectedSheetId: null });
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [applyRouteState]);
 
   const handleLogout = () => {
     clearAuthSession();
+    supabase?.auth.signOut().catch(() => {});
     setUser(null);
-    setSelectedBasketId(null);
-    setSelectedSheetId(null);
-    setMode('portal');
+    const resetRoute = { mode: 'portal', selectedBasketId: null, selectedSheetId: null };
+    applyRouteState(resetRoute);
+    window.history.replaceState({ authMode: 'login' }, '', '#login');
   };
 
   // Standalone Phase 1 Quick Extractor (also accessible without logging in)
@@ -49,14 +174,20 @@ export default function App() {
           <Navbar
             user={user}
             activeMode={mode}
-            onSwitchMode={(next) => setMode(next)}
+            onSwitchMode={(next) =>
+              navigateTo({
+                mode: next,
+                selectedBasketId: next === 'portal' ? selectedBasketId : null,
+                selectedSheetId: next === 'portal' ? null : selectedSheetId,
+              })
+            }
             onLogout={handleLogout}
           />
         ) : (
           <div className="border-b border-slate-200 bg-white px-6 py-2.5 text-right">
             <button
               type="button"
-              onClick={() => setMode('portal')}
+              onClick={() => navigateTo({ mode: 'portal', selectedBasketId: null, selectedSheetId: null })}
               className="text-xs font-semibold text-[#800020] hover:underline"
             >
               &larr; Back to Login / Teacher Portal
@@ -74,7 +205,10 @@ export default function App() {
       <AuthPage
         onAuthSuccess={(loggedInUser) => {
           setUser(loggedInUser);
-          setMode('portal');
+          navigateTo(
+            { mode: 'portal', selectedBasketId: null, selectedSheetId: null },
+            { replace: hasAuthCallbackHash(), roleOverride: loggedInUser?.role }
+          );
         }}
       />
     );
@@ -87,18 +221,24 @@ export default function App() {
         <Navbar
           user={user}
           activeMode={mode}
-          onSwitchMode={() => setSelectedSheetId(null)}
+          onSwitchMode={() =>
+            navigateTo({ mode: 'portal', selectedBasketId: null, selectedSheetId: null })
+          }
           onLogout={handleLogout}
         />
         {selectedSheetId ? (
           <StudentResultPage
             sheetId={selectedSheetId}
-            onBack={() => setSelectedSheetId(null)}
+            onBack={() =>
+              navigateTo({ mode: 'portal', selectedBasketId: null, selectedSheetId: null })
+            }
           />
         ) : (
           <StudentDashboard
             user={user}
-            onSelectExam={(sid) => setSelectedSheetId(sid)}
+            onSelectExam={(sid) =>
+              navigateTo({ mode: 'portal', selectedBasketId: null, selectedSheetId: sid })
+            }
           />
         )}
       </div>
@@ -113,9 +253,10 @@ export default function App() {
           user={user}
           activeMode={mode}
           onSwitchMode={(next) => {
-            setMode(next);
             if (next === 'portal') {
-              setSelectedSheetId(null);
+              navigateTo({ mode: 'portal', selectedBasketId: null, selectedSheetId: null });
+            } else {
+              navigateTo({ mode: next, selectedBasketId: null, selectedSheetId: null });
             }
           }}
           onLogout={handleLogout}
@@ -124,16 +265,26 @@ export default function App() {
         {selectedSheetId ? (
           <SheetResultView
             sheetId={selectedSheetId}
-            onBack={() => setSelectedSheetId(null)}
+            onBack={() =>
+              navigateTo({ mode: 'portal', selectedBasketId, selectedSheetId: null })
+            }
           />
         ) : selectedBasketId ? (
           <BasketDetail
             basketId={selectedBasketId}
-            onBack={() => setSelectedBasketId(null)}
-            onOpenSheet={(sid) => setSelectedSheetId(sid)}
+            onBack={() =>
+              navigateTo({ mode: 'portal', selectedBasketId: null, selectedSheetId: null })
+            }
+            onOpenSheet={(sid) =>
+              navigateTo({ mode: 'portal', selectedBasketId, selectedSheetId: sid })
+            }
           />
         ) : (
-          <TeacherDashboard onSelectBasket={(bid) => setSelectedBasketId(bid)} />
+          <TeacherDashboard
+            onSelectBasket={(bid) =>
+              navigateTo({ mode: 'portal', selectedBasketId: bid, selectedSheetId: null })
+            }
+          />
         )}
       </div>
     </EvaluationProvider>

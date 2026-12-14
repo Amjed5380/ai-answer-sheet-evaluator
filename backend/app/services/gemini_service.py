@@ -1,12 +1,10 @@
-import io
 import json
 import tempfile
 import os
-from pathlib import Path
 from typing import Tuple, Dict, Any, Optional, Type, TypeVar
 from google import genai
 from google.genai import types
-from google.genai.errors import APIError, ClientError
+from google.genai.errors import ClientError
 from pydantic import BaseModel
 
 from app.config import settings

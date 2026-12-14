@@ -44,7 +44,7 @@ const ChatMessageBubble = memo(function ChatMessageBubble({ msg }) {
         }`}
       >
         {isStudent ? (
-          <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed">
+          <p className="whitespace-pre-wrap break-words text-[15px] leading-relaxed">
             {msg.message}
           </p>
         ) : (
@@ -52,7 +52,7 @@ const ChatMessageBubble = memo(function ChatMessageBubble({ msg }) {
             <MarkdownMathRenderer content={msg.message} />
             {msg.sources && msg.sources.length > 0 && (
               <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-slate-200/80 pt-2">
-                <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                   <BookOpen className="h-3 w-3" />
                   Sources:
                 </span>
@@ -60,7 +60,7 @@ const ChatMessageBubble = memo(function ChatMessageBubble({ msg }) {
                   <span
                     key={sIdx}
                     title={src.excerpt || src.label}
-                    className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-700"
+                    className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700"
                   >
                     {src.label}
                     {src.question_label && !src.label.includes(src.question_label)
@@ -196,10 +196,15 @@ export default function ExamTutorChat({
 
     const flushPendingDeltas = () => {
       rafIdRef.current = null;
+      const buf = pendingDeltaRef.current;
+      if (!buf) return;
+      // Release large chunks smoothly across frames while draining quickly (~60fps)
+      const take = buf.length <= 24 ? buf.length : Math.max(16, Math.ceil(buf.length / 4));
+      const chunk = buf.slice(0, take);
+      pendingDeltaRef.current = buf.slice(take);
+      setStreamingText((prev) => prev + chunk);
       if (pendingDeltaRef.current) {
-        const chunk = pendingDeltaRef.current;
-        pendingDeltaRef.current = '';
-        setStreamingText((prev) => prev + chunk);
+        rafIdRef.current = requestAnimationFrame(flushPendingDeltas);
       }
     };
 
@@ -278,7 +283,9 @@ export default function ExamTutorChat({
   return (
     <div
       className={`flex flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white ${
-        isFloating ? 'h-[620px] max-h-[80vh] shadow-2xl' : 'h-[74vh] shadow-xs'
+        isFloating
+          ? 'h-[680px] max-h-[calc(100vh-8.5rem)] shadow-2xl'
+          : 'h-[78vh] shadow-xs'
       }`}
     >
       {/* Header */}
@@ -292,8 +299,8 @@ export default function ExamTutorChat({
             </span>
           </div>
           <div>
-            <h3 className="text-sm font-bold text-slate-900">ExamBuddy</h3>
-            <p className="text-[11px] text-slate-500">
+            <h3 className="text-base font-bold text-slate-900">ExamBuddy</h3>
+            <p className="text-xs text-slate-500">
               Grounded in {examName || 'this examination'} &amp; your evaluated answers
             </p>
           </div>
@@ -379,10 +386,10 @@ export default function ExamTutorChat({
               <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#fbf0f2] text-[#800020]">
                 <Sparkles className="h-6 w-6" />
               </div>
-              <h4 className="mt-3 text-sm font-bold text-slate-900">
+              <h4 className="mt-3 text-base font-bold text-slate-900">
                 Ask ExamBuddy
               </h4>
-              <p className="mt-1 max-w-md text-xs text-slate-500">
+              <p className="mt-1 max-w-md text-sm text-slate-500">
                 Ask about why marks were deducted, which concepts you missed, how to improve your
                 diagrams or calculations, or which topics to revise for this exam.
               </p>
@@ -393,7 +400,7 @@ export default function ExamTutorChat({
                     key={q}
                     type="button"
                     onClick={() => handleSend(q)}
-                    className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:border-[#e7b4bf] hover:bg-[#fbf0f2] hover:text-[#800020]"
+                    className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-[13px] font-medium text-slate-700 transition hover:border-[#e7b4bf] hover:bg-[#fbf0f2] hover:text-[#800020]"
                   >
                     {q}
                   </button>
@@ -419,8 +426,8 @@ export default function ExamTutorChat({
                   </div>
                 </div>
               ) : (
-                <div className="flex items-center gap-2 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-600">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#800020]" />
+                <div className="flex items-center gap-2 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm text-slate-600">
+                  <Loader2 className="h-4 w-4 animate-spin text-[#800020]" />
                   <span>{streamStatus || 'Searching your answer sheet & exam references...'}</span>
                 </div>
               )}
@@ -471,7 +478,7 @@ export default function ExamTutorChat({
               type="button"
               disabled={sending}
               onClick={() => handleSend(q)}
-              className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:border-[#e7b4bf] hover:text-[#800020] disabled:opacity-50"
+              className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:border-[#e7b4bf] hover:text-[#800020] disabled:opacity-50"
             >
               {q}
             </button>
@@ -493,13 +500,13 @@ export default function ExamTutorChat({
                 ? `Ask about Question ${focusedQuestionLabel}...`
                 : 'Ask about your marks, mistakes, or concepts in this exam...'
             }
-            className="flex-1 resize-none rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-[#800020] focus:outline-none focus:ring-2 focus:ring-[#800020]/15 disabled:bg-slate-50"
+            className="flex-1 resize-none rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#800020] focus:outline-none focus:ring-2 focus:ring-[#800020]/15 disabled:bg-slate-50"
           />
           <button
             type="button"
             disabled={sending || !input.trim()}
             onClick={() => handleSend()}
-            className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl bg-[#800020] px-4 text-xs font-semibold text-white transition hover:bg-[#66001a] disabled:opacity-50"
+            className="inline-flex h-11 items-center justify-center gap-1.5 rounded-xl bg-[#800020] px-4 text-sm font-semibold text-white transition hover:bg-[#66001a] disabled:opacity-50"
           >
             {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
             Send

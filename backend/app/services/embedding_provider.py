@@ -1,10 +1,10 @@
-import os
 import json
 import time
 import hashlib
 import random
+import threading
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from openai import OpenAI, RateLimitError, InternalServerError, APIConnectionError, APIStatusError
 from app.config import settings
 from app.utils.logging_config import logger
@@ -50,6 +50,7 @@ class EmbeddingProvider:
         cache_base = cache_dir or (settings.STORAGE_DIR / "cache")
         cache_base.mkdir(parents=True, exist_ok=True)
         self.cache_file = cache_base / "embeddings_cache.json"
+        self._lock = threading.Lock()
         self._cache = self._load_cache()
 
         self._client: Optional[OpenAI] = None
@@ -61,17 +62,18 @@ class EmbeddingProvider:
 
     @property
     def client(self) -> OpenAI:
-        if self._client is None:
-            key = self._get_api_key()
-            self._client = OpenAI(
-                api_key=key,
-                base_url=self.base_url,
-                default_headers={
-                    "HTTP-Referer": "http://localhost:8000",
-                    "X-Title": "AI Answer Sheet Evaluator",
-                },
-            )
-        return self._client
+        with self._lock:
+            if self._client is None:
+                key = self._get_api_key()
+                self._client = OpenAI(
+                    api_key=key,
+                    base_url=self.base_url,
+                    default_headers={
+                        "HTTP-Referer": "http://localhost:8000",
+                        "X-Title": "AI Answer Sheet Evaluator",
+                    },
+                )
+            return self._client
 
     def _load_cache(self) -> dict:
         if self.cache_file.exists():
@@ -84,8 +86,10 @@ class EmbeddingProvider:
 
     def _save_cache(self):
         try:
-            with open(self.cache_file, "w", encoding="utf-8") as f:
+            tmp_file = self.cache_file.with_suffix(".tmp")
+            with open(tmp_file, "w", encoding="utf-8") as f:
                 json.dump(self._cache, f)
+            tmp_file.replace(self.cache_file)
         except Exception as e:
             logger.warning(f"Failed to save embeddings cache to {self.cache_file}: {e}")
 
@@ -115,9 +119,18 @@ class EmbeddingProvider:
             except (RateLimitError, InternalServerError, APIConnectionError, APIStatusError) as e:
                 # Check status code if available
                 status_code = getattr(e, "status_code", None)
+                err_msg = str(e).lower()
+                is_daily_quota = (
+                    "free-models-per-day" in err_msg
+                    or "daily_limit" in err_msg
+                    or "free_daily_limit" in err_msg
+                )
                 is_retryable = (
-                    isinstance(e, (RateLimitError, InternalServerError, APIConnectionError))
-                    or (status_code and (status_code == 429 or status_code >= 500))
+                    not is_daily_quota
+                    and (
+                        isinstance(e, (RateLimitError, InternalServerError, APIConnectionError))
+                        or (status_code and (status_code == 429 or status_code >= 500))
+                    )
                 )
                 if is_retryable and attempt < self.max_retries:
                     delay = min(self.base_delay * (2 ** (attempt - 1)) + random.uniform(0.1, 0.5), 30.0)
@@ -140,59 +153,63 @@ class EmbeddingProvider:
 
         raise RuntimeError(f"Failed to generate embeddings after {self.max_retries} attempts.")
 
-    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+    def _embed_texts(self, texts: List[str], prefix: str) -> List[List[float]]:
         """
-        Embed a list of document passages, using the cache for already-embedded texts
-        and prepending EMBED_PASSAGE_PREFIX if configured.
+        Embed a list of texts in batches with thread-safe disk caching, prefix handling,
+        and per-batch deduplication.
         """
         if not texts:
             return []
 
         results: List[Optional[List[float]]] = [None] * len(texts)
-        missing_indices: List[int] = []
-        missing_texts_to_send: List[str] = []
+        missing_by_key: dict[str, str] = {}
+        missing_order: List[Tuple[int, str]] = []
 
-        # 1. Check cache
-        for idx, text in enumerate(texts):
-            ckey = self._cache_key(text)
-            if ckey in self._cache:
-                results[idx] = self._cache[ckey]
-            else:
-                missing_indices.append(idx)
-                # Apply passage prefix if configured
-                formatted = f"{self.passage_prefix}{text}" if self.passage_prefix else text
-                missing_texts_to_send.append(formatted)
+        with self._lock:
+            for idx, text in enumerate(texts):
+                ckey = self._cache_key(text)
+                cached = self._cache.get(ckey)
+                if cached is not None:
+                    results[idx] = cached
+                else:
+                    missing_order.append((idx, ckey))
+                    if ckey not in missing_by_key:
+                        missing_by_key[ckey] = f"{prefix}{text}" if prefix else text
 
-        # 2. Embed missing items in batches
-        if missing_indices:
-            new_embeddings: List[List[float]] = []
-            for i in range(0, len(missing_texts_to_send), self.batch_size):
-                batch = missing_texts_to_send[i : i + self.batch_size]
-                batch_vectors = self._call_api_with_retry(batch)
-                new_embeddings.extend(batch_vectors)
+        if missing_by_key:
+            unique_keys = list(missing_by_key.keys())
+            unique_inputs = [missing_by_key[k] for k in unique_keys]
+            new_vectors: List[List[float]] = []
+            for i in range(0, len(unique_inputs), self.batch_size):
+                batch = unique_inputs[i : i + self.batch_size]
+                new_vectors.extend(self._call_api_with_retry(batch))
 
-            # Store in cache and populate results
-            for idx, vec in zip(missing_indices, new_embeddings):
-                results[idx] = vec
-                ckey = self._cache_key(texts[idx])
-                self._cache[ckey] = vec
+            key_to_vec = dict(zip(unique_keys, new_vectors))
+            with self._lock:
+                for k, vec in key_to_vec.items():
+                    self._cache[k] = vec
+                self._save_cache()
 
-            self._save_cache()
+            for idx, ckey in missing_order:
+                results[idx] = key_to_vec[ckey]
 
         return [vec for vec in results if vec is not None]
+
+    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        """
+        Embed a list of document passages, using the cache for already-embedded texts
+        and prepending EMBED_PASSAGE_PREFIX if configured.
+        """
+        return self._embed_texts(texts, self.passage_prefix)
+
+    def embed_queries(self, texts: List[str]) -> List[List[float]]:
+        """
+        Embed multiple search queries in batched API calls, applying EMBED_QUERY_PREFIX.
+        """
+        return self._embed_texts(texts, self.query_prefix)
 
     def embed_query(self, text: str) -> List[float]:
         """
         Embed a single search query, applying EMBED_QUERY_PREFIX if configured.
         """
-        ckey = self._cache_key(text)
-        if ckey in self._cache:
-            return self._cache[ckey]
-
-        formatted = f"{self.query_prefix}{text}" if self.query_prefix else text
-        vectors = self._call_api_with_retry([formatted])
-        vector = vectors[0]
-
-        self._cache[ckey] = vector
-        self._save_cache()
-        return vector
+        return self.embed_queries([text])[0]

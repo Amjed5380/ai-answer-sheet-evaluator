@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime
 import secrets
 import sqlalchemy as sa
 from sqlalchemy.orm import declarative_base, sessionmaker
@@ -115,6 +115,25 @@ def _apply_safe_migrations(target_engine) -> None:
             migrations.append(
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS teacher_unique_id VARCHAR(64) NULL"
             )
+        if "supabase_uid" not in user_cols:
+            migrations.append(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS supabase_uid VARCHAR(64) NULL"
+            )
+            migrations.append(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_users_supabase_uid ON users (supabase_uid)"
+            )
+        if "auth_provider" not in user_cols:
+            migrations.append(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider VARCHAR(32) NOT NULL DEFAULT 'local'"
+            )
+        if "email_verified" not in user_cols:
+            migrations.append(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT FALSE"
+            )
+        # Allow nullable hashed_password for Google OAuth / Supabase-verified users
+        migrations.append(
+            "ALTER TABLE users ALTER COLUMN hashed_password DROP NOT NULL"
+        )
         # Ensure teacher_unique_id is indexed (non-unique) so multiple teachers can share the unified code
         migrations.append(
             "ALTER TABLE users DROP CONSTRAINT IF EXISTS users_teacher_unique_id_key"

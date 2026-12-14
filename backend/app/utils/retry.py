@@ -1,7 +1,6 @@
 import time
 import random
-import asyncio
-from typing import Callable, TypeVar, Any
+from typing import Callable, TypeVar
 from app.config import settings
 from app.utils.logging_config import logger
 
@@ -57,31 +56,3 @@ def execute_with_retry(func: Callable[[], T], operation_name: str = "Gemini API 
                 f"Retrying in {delay:.2f} seconds..."
             )
             time.sleep(delay)
-
-async def execute_with_retry_async(func: Callable[[], Any], operation_name: str = "Gemini API Call") -> tuple[Any, int]:
-    """
-    Execute an async callable with exponential backoff retry for transient and 429 errors.
-    Returns (result, retry_count).
-    """
-    max_retries = settings.GEMINI_MAX_RETRIES
-    base_delay = settings.GEMINI_RETRY_BASE_DELAY
-    retries = 0
-
-    while True:
-        try:
-            if settings.REQUEST_DELAY_SECONDS > 0:
-                await asyncio.sleep(settings.REQUEST_DELAY_SECONDS)
-            result = await func()
-            return result, retries
-        except Exception as exc:
-            if not is_retryable_exception(exc) or retries >= max_retries:
-                logger.error(f"{operation_name} failed definitively after {retries} retries: {exc}")
-                raise exc
-            
-            retries += 1
-            delay = (base_delay * (2 ** (retries - 1))) + random.uniform(0.1, 0.5)
-            logger.warning(
-                f"{operation_name} encountered retryable error (attempt {retries}/{max_retries}): {exc}. "
-                f"Retrying in {delay:.2f} seconds..."
-            )
-            await asyncio.sleep(delay)

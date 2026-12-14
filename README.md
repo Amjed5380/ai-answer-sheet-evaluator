@@ -16,7 +16,6 @@ ai-answer-sheet-evaluator/
 │   │   ├── main.py                    # FastAPI application & lifespan
 │   │   ├── schemas.py                 # Strict Pydantic models (ExtractionResult, Answer, etc.)
 │   │   ├── config.py                  # Dotenv settings & directory config
-│   │   ├── cli.py                     # CLI tool for single-pass PDF extraction
 │   │   │
 │   │   ├── api/
 │   │   │   └── extraction_routes.py   # POST /api/extract, GET /api/health, GET /api/results
@@ -24,7 +23,6 @@ ai-answer-sheet-evaluator/
 │   │   ├── services/
 │   │   │   ├── gemini_service.py      # Official Google GenAI SDK single-pass engine
 │   │   │   ├── extraction_service.py  # Validation, extraction orchestration, local JSON storage
-│   │   │   ├── langchain_service.py   # LangChain prompt composition & parser pipeline
 │   │   │   └── pdf_service.py         # PDF byte validation, header check, page counting
 │   │   │
 │   │   ├── prompts/
@@ -36,9 +34,8 @@ ai-answer-sheet-evaluator/
 │   │
 │   ├── tests/
 │   │   ├── test_schemas.py            # Pydantic schema validation tests
-│   │   ├── test_extraction.py         # PDF validation, retry logic, LangChain parser tests
+│   │   ├── test_extraction.py         # PDF validation, retry logic, extraction tests
 │   │   ├── test_api_routes.py         # FastAPI endpoints integration tests
-│   │   ├── test_cli.py                # CLI output and error tests
 │   │   └── run_tests.py               # Standalone test runner
 │   │
 │   ├── .env.example
@@ -73,9 +70,6 @@ ai-answer-sheet-evaluator/
 │   └── index.html
 │
 ├── extracted_results/                 # Saved extraction JSON files with timestamp names
-├── scripts/
-│   └── create_sample_answersheet.py   # Realistic 3-page test PDF generator
-├── sample_answersheet.pdf             # Generated sample student answer sheet
 ├── .env.example
 ├── .gitignore
 └── README.md
@@ -163,12 +157,6 @@ If you have PostgreSQL installed locally on your computer:
    DATABASE_URL=postgresql+psycopg2://<username>:<password>@localhost:5432/answer_evaluator
    ```
 
-#### Verify Database Setup
-You can verify table creation, JSON column serialization, and model relationships at any time:
-```bash
-python backend/scripts/test_db.py
-```
-
 ---
 
 ### 2. Configure Backend Environment
@@ -233,40 +221,7 @@ Open `http://localhost:5173` in your browser.
 
 ---
 
-### 4. CLI Usage
-
-Extract any answer sheet directly from the command line:
-
-```bash
-# From repository root
-python backend/app/cli.py extract "sample_answersheet.pdf"
-
-# Or from backend directory
-cd backend
-python -m app.cli extract "../sample_answersheet.pdf"
-```
-
-The CLI prints:
-- Document validation and single-pass transmission status
-- Model used and execution time
-- Token usage (input, output, total tokens)
-- Full structured JSON output
-- Question summary (question numbers, pages, word counts, visuals)
-- Path to the saved JSON file in `extracted_results/`
-
----
-
-### 5. Generate Test Answer Sheet PDF
-
-A realistic 3-page test PDF with handwriting-style math, spelling errors, struck text, a binary search tree, a flowchart, an RC filter circuit, and an operation complexity table is included (`sample_answersheet.pdf`). You can re-generate it at any time:
-
-```bash
-python scripts/create_sample_answersheet.py
-```
-
----
-
-### 6. Run Unit & Integration Tests
+### 4. Run Unit & Integration Tests
 
 ```bash
 cd backend

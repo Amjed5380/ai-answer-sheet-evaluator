@@ -5,26 +5,45 @@
 
 const TOKEN_KEY = 'ai_evaluator_token';
 const USER_KEY = 'ai_evaluator_user';
+const REMEMBER_EMAIL_KEY = 'ai_evaluator_remember_email';
 
 export function getStoredToken() {
-  return localStorage.getItem(TOKEN_KEY);
+  return sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY);
 }
 
 export function getStoredUser() {
   try {
-    const raw = localStorage.getItem(USER_KEY);
+    const raw = sessionStorage.getItem(USER_KEY) || localStorage.getItem(USER_KEY);
     return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
   }
 }
 
-export function saveAuthSession(token, user) {
-  localStorage.setItem(TOKEN_KEY, token);
-  localStorage.setItem(USER_KEY, JSON.stringify(user));
+export function getRememberedEmail() {
+  return localStorage.getItem(REMEMBER_EMAIL_KEY) || '';
+}
+
+function saveAuthSession(token, user, rememberMe = true) {
+  sessionStorage.removeItem(TOKEN_KEY);
+  sessionStorage.removeItem(USER_KEY);
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(USER_KEY);
+
+  const storage = rememberMe ? localStorage : sessionStorage;
+  storage.setItem(TOKEN_KEY, token);
+  storage.setItem(USER_KEY, JSON.stringify(user));
+
+  if (rememberMe && user?.email) {
+    localStorage.setItem(REMEMBER_EMAIL_KEY, user.email);
+  } else if (!rememberMe) {
+    localStorage.removeItem(REMEMBER_EMAIL_KEY);
+  }
 }
 
 export function clearAuthSession() {
+  sessionStorage.removeItem(TOKEN_KEY);
+  sessionStorage.removeItem(USER_KEY);
   localStorage.removeItem(TOKEN_KEY);
   localStorage.removeItem(USER_KEY);
 }
@@ -88,12 +107,12 @@ export async function registerUser({ name, email, password, role, teacherUniqueI
   return data;
 }
 
-export async function loginUser({ email, password }) {
+export async function loginUser({ email, password, rememberMe = true }) {
   const data = await apiRequest('/api/auth/login', {
     method: 'POST',
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify({ email, password, remember_me: rememberMe }),
   });
-  saveAuthSession(data.access_token, data.user);
+  saveAuthSession(data.access_token, data.user, rememberMe);
   return data;
 }
 
@@ -101,28 +120,42 @@ export async function fetchCurrentUser() {
   return apiRequest('/api/auth/me');
 }
 
+export async function verifyTeacherId(teacherUniqueId) {
+  return apiRequest('/api/auth/verify-teacher-id', {
+    method: 'POST',
+    body: JSON.stringify({ teacher_unique_id: teacherUniqueId }),
+  });
+}
+
+export async function exchangeSupabaseSession({
+  accessToken,
+  role = null,
+  name = null,
+  teacherUniqueId = null,
+  rememberMe = true,
+}) {
+  const payload = {
+    access_token: accessToken,
+    remember_me: rememberMe,
+  };
+  if (role) payload.role = role;
+  if (name) payload.name = name;
+  if (role === 'teacher' && teacherUniqueId) {
+    payload.teacher_unique_id = teacherUniqueId;
+  }
+
+  const data = await apiRequest('/api/auth/supabase', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  if (!data.needs_onboarding && data.access_token && data.user) {
+    saveAuthSession(data.access_token, data.user, rememberMe);
+  }
+  return data;
+}
+
 export async function listRegisteredStudents() {
   return apiRequest('/api/auth/students');
-}
-
-export async function listTeacherAccessCodes() {
-  return apiRequest('/api/auth/teacher-ids');
-}
-
-export async function createTeacherAccessCode({ code = '', label = '' } = {}) {
-  return apiRequest('/api/auth/teacher-ids', {
-    method: 'POST',
-    body: JSON.stringify({
-      code: code?.trim() || null,
-      label: label?.trim() || null,
-    }),
-  });
-}
-
-export async function deleteTeacherAccessCode(codeId) {
-  return apiRequest(`/api/auth/teacher-ids/${codeId}`, {
-    method: 'DELETE',
-  });
 }
 
 // -----------------------------------------------------------------------------
@@ -201,12 +234,6 @@ export async function fetchSheetPdfBlobUrl(sheetId) {
 
 export async function digitizeSheet(sheetId) {
   return apiRequest(`/api/sheets/${sheetId}/digitize`, { method: 'POST' });
-}
-
-export async function evaluateSheet(sheetId, defaultMaxMarks = 10.0) {
-  return apiRequest(`/api/sheets/${sheetId}/evaluate?default_max_marks=${defaultMaxMarks}`, {
-    method: 'POST',
-  });
 }
 
 async function readSseStream(res, onEvent) {
@@ -320,16 +347,8 @@ export async function getStudentDashboard() {
   return apiRequest('/api/student/dashboard');
 }
 
-export async function listStudentExams() {
-  return apiRequest('/api/student/exams');
-}
-
 export async function getStudentExamDetail(sheetId) {
   return apiRequest(`/api/student/exams/${sheetId}`);
-}
-
-export async function getStudentExamQuestions(sheetId) {
-  return apiRequest(`/api/student/exams/${sheetId}/questions`);
 }
 
 export async function fetchStudentExamPdfBlob(sheetId, { download = false } = {}) {
@@ -340,16 +359,6 @@ export async function fetchStudentExamPdfBlob(sheetId, { download = false } = {}
 
 export async function getTutorChatHistory(sheetId) {
   return apiRequest(`/api/student/exams/${sheetId}/chat`);
-}
-
-export async function sendTutorChatMessage(sheetId, { message, questionLabel = null }) {
-  return apiRequest(`/api/student/exams/${sheetId}/chat`, {
-    method: 'POST',
-    body: JSON.stringify({
-      message,
-      question_label: questionLabel || null,
-    }),
-  });
 }
 
 export async function sendTutorChatMessageStream(

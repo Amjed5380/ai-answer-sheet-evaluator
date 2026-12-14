@@ -2,7 +2,7 @@ import json
 import re
 import datetime
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Optional
 
 from app.config import settings
 from app.prompts.extraction_prompt import (
@@ -23,7 +23,7 @@ from app.services.extraction_validator import (
     normalize_extraction_result,
     validate_extraction_result,
 )
-from app.services.pdf_service import PDFService, PDFValidationError
+from app.services.pdf_service import PDFService
 from app.services.gemini_service import GeminiService
 from app.utils.logging_config import logger
 

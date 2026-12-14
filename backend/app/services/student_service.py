@@ -12,7 +12,6 @@ from app.schemas import (
     StudentExamItem,
     StudentOverrideInfo,
     StudentQuestionEvaluationItem,
-    TeacherOverrideSummary,
     UserResponse,
 )
 from app.services.chunking_service import parse_question_label

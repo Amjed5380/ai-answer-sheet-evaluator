@@ -87,7 +87,7 @@ export default function StudentDashboard({ user, onSelectExam }) {
   const exams = dashboard?.exams || [];
 
   return (
-    <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6">
+    <div className="w-full px-4 py-8 sm:px-6 lg:px-8">
       {/* Student Profile & Welcome Banner */}
       <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -104,16 +104,16 @@ export default function StudentDashboard({ user, onSelectExam }) {
                   Student Portal
                 </span>
               </div>
-              <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500">
+              <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-slate-500">
                 {profile?.email && (
-                  <span className="inline-flex items-center gap-1">
-                    <Mail className="h-3.5 w-3.5" />
+                  <span className="inline-flex items-center gap-1.5">
+                    <Mail className="h-4 w-4" />
                     {profile.email}
                   </span>
                 )}
                 {profile?.created_at && (
-                  <span className="inline-flex items-center gap-1">
-                    <Calendar className="h-3.5 w-3.5" />
+                  <span className="inline-flex items-center gap-1.5">
+                    <Calendar className="h-4 w-4" />
                     Member since {formatDate(profile.created_at)}
                   </span>
                 )}
@@ -125,16 +125,16 @@ export default function StudentDashboard({ user, onSelectExam }) {
             type="button"
             onClick={loadDashboard}
             disabled={loading}
-            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-60"
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-[13px] font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-60"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
             Refresh
           </button>
         </div>
 
         {/* Overall Academic Performance Summary Bar */}
         {!loading && !error && (
-          <div className="mt-5 rounded-xl border border-slate-100 bg-slate-50/80 px-4 py-3 text-xs text-slate-600">
+          <div className="mt-5 rounded-xl border border-slate-100 bg-slate-50/80 px-4 py-3 text-[13px] text-slate-600">
             {summary.released_exams_count > 0 ? (
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span>
@@ -167,7 +167,7 @@ export default function StudentDashboard({ user, onSelectExam }) {
       {/* KPI Summary Cards */}
       <div className="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3.5">
             <div className="rounded-xl bg-[#fbf0f2] p-2.5 text-[#800020]">
               <FileCheck2 className="h-5 w-5" />
             </div>
@@ -183,7 +183,7 @@ export default function StudentDashboard({ user, onSelectExam }) {
         </div>
 
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3.5">
             <div className="rounded-xl bg-emerald-50 p-2.5 text-emerald-700">
               <TrendingUp className="h-5 w-5" />
             </div>
@@ -203,7 +203,7 @@ export default function StudentDashboard({ user, onSelectExam }) {
         </div>
 
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3.5">
             <div className="rounded-xl bg-amber-50 p-2.5 text-amber-700">
               <Award className="h-5 w-5" />
             </div>
@@ -223,7 +223,7 @@ export default function StudentDashboard({ user, onSelectExam }) {
         </div>
 
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3.5">
             <div className="rounded-xl bg-slate-100 p-2.5 text-slate-600">
               <Clock className="h-5 w-5" />
             </div>
@@ -300,7 +300,7 @@ export default function StudentDashboard({ user, onSelectExam }) {
                   {exams.map((exam) => (
                     <tr key={exam.sheet_id} className="hover:bg-slate-50/70">
                       <td className="px-6 py-4">
-                        <p className="font-semibold text-slate-900">{exam.exam_name}</p>
+                        <p className="text-[15px] font-semibold text-slate-900">{exam.exam_name}</p>
                         <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
                           {exam.class_name && <span>{exam.class_name}</span>}
                           {exam.roll_number && <span>Roll: {exam.roll_number}</span>}
@@ -320,10 +320,10 @@ export default function StudentDashboard({ user, onSelectExam }) {
                           <span className="text-slate-400">—</span>
                         )}
                       </td>
-                      <td className="px-6 py-4 text-xs text-slate-600">
+                      <td className="px-6 py-4 text-[13px] text-slate-600">
                         {formatDate(exam.published_at || exam.exam_date)}
                       </td>
-                      <td className="px-6 py-4 font-semibold text-slate-900">
+                      <td className="px-6 py-4 text-[15px] font-semibold text-slate-900">
                         {exam.is_published ? (
                           <span>
                             {exam.marks_obtained}{' '}
@@ -339,7 +339,7 @@ export default function StudentDashboard({ user, onSelectExam }) {
                         {exam.is_published && exam.percentage != null ? (
                           <div className="flex items-center gap-2">
                             <span className="font-bold text-[#800020]">{exam.percentage}%</span>
-                            <div className="hidden h-1.5 w-16 overflow-hidden rounded-full bg-slate-200 sm:block">
+                            <div className="hidden h-2 w-16 overflow-hidden rounded-full bg-slate-200 sm:block">
                               <div
                                 className="h-full bg-[#800020]"
                                 style={{ width: `${Math.min(100, Math.max(0, exam.percentage))}%` }}
@@ -358,9 +358,9 @@ export default function StudentDashboard({ user, onSelectExam }) {
                           <button
                             type="button"
                             onClick={() => onSelectExam(exam.sheet_id)}
-                            className="inline-flex items-center gap-1.5 rounded-xl bg-[#800020] px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-[#66001a]"
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-[#800020] px-3.5 py-2 text-[13px] font-semibold text-white shadow-xs transition hover:bg-[#66001a]"
                           >
-                            <Eye className="h-3.5 w-3.5" />
+                            <Eye className="h-4 w-4" />
                             View Result
                           </button>
                         ) : (

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Layers, AlertCircle, Image as ImageIcon, Tag, Hash, FileText } from 'lucide-react';
+import { AlertCircle, Image as ImageIcon } from 'lucide-react';
 import katex from 'katex';
 
 /**

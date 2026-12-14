@@ -1,6 +1,5 @@
 from dataclasses import dataclass, field
 from typing import List, Optional, Set, Tuple
-import pymupdf
 
 from app.schemas import (
     Answer,

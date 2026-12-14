@@ -43,7 +43,7 @@ function renderInlineWithMath(text, keyPrefix = 'in') {
       parts.push(
         <code
           key={`${keyPrefix}-c-${idx++}`}
-          className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px] text-slate-800"
+          className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[13px] text-slate-800"
         >
           {tok.slice(1, -1)}
         </code>
@@ -120,7 +120,7 @@ export default function MarkdownMathRenderer({ content }) {
         elements.push(
           <pre
             key={`code-${sIdx}`}
-            className="my-2 overflow-x-auto rounded-lg bg-slate-900 p-3 font-mono text-xs text-slate-100"
+            className="my-2 overflow-x-auto rounded-lg bg-slate-900 p-3 font-mono text-[13px] text-slate-100"
           >
             <code>{inner}</code>
           </pre>
@@ -190,8 +190,8 @@ export default function MarkdownMathRenderer({ content }) {
               key={`tbl-${keyBase}`}
               className="my-2.5 overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-2xs"
             >
-              <table className="w-full border-collapse text-left text-xs">
-                <thead className="border-b border-slate-200 bg-slate-100/90 text-[11px] font-bold uppercase tracking-wide text-slate-700">
+              <table className="w-full border-collapse text-left text-[13.5px]">
+                <thead className="border-b border-slate-200 bg-slate-100/90 text-xs font-bold uppercase tracking-wide text-slate-700">
                   <tr>
                     {headers.map((h, hIdx) => (
                       <th
@@ -265,8 +265,8 @@ export default function MarkdownMathRenderer({ content }) {
           const level = hMatch[1].length;
           const headingCls =
             level <= 2
-              ? 'mt-3 mb-1 text-[14px] font-bold text-slate-900 border-b border-slate-100 pb-1'
-              : 'mt-2.5 mb-1 text-[13px] font-bold text-[#800020]';
+              ? 'mt-3 mb-1 text-base font-bold text-slate-900 border-b border-slate-100 pb-1'
+              : 'mt-2.5 mb-1 text-[15px] font-bold text-[#800020]';
           elements.push(
             <p key={`h-${keyBase}`} className={headingCls}>
               {renderInlineWithMath(hMatch[2], `hi-${keyBase}`)}
@@ -288,5 +288,5 @@ export default function MarkdownMathRenderer({ content }) {
     return elements;
   }, [content]);
 
-  return <div className="min-w-0 space-y-1 text-[13px] leading-relaxed">{rendered}</div>;
+  return <div className="min-w-0 space-y-1.5 text-[15px] leading-relaxed">{rendered}</div>;
 }

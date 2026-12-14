@@ -3,7 +3,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import AnswerSheet, Basket, ChatMessage, User
+from app.models import Basket, ChatMessage, User
 from app.prompts.tutor_prompt import (
     CLARIFICATION_MESSAGE,
     INJECTION_REJECTION_MESSAGE,

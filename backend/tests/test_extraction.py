@@ -6,7 +6,6 @@ from app.schemas import ExtractionResult, StudentMetadata, Answer, VisualDescrip
 from app.services.pdf_service import PDFService, PDFValidationError
 from app.services.extraction_service import ExtractionService
 from app.services.gemini_service import GeminiService
-from app.services.langchain_service import LangChainExtractionPipeline
 from app.utils.retry import is_retryable_exception, execute_with_retry
 
 def create_dummy_pdf(num_pages: int = 1) -> bytes:
@@ -53,39 +52,6 @@ def test_execute_with_retry_succeeds_on_second_attempt():
     assert result == "success"
     assert retries == 1
     assert calls == 2
-
-def test_langchain_pipeline_prompt_and_parser():
-    pipeline = LangChainExtractionPipeline()
-    prompt_str = pipeline.compose_full_prompt("exam_sheet.pdf")
-    assert "exam_sheet.pdf" in prompt_str
-    assert "STRICT RULES" in prompt_str
-    assert "question_number" in pipeline.get_format_instructions()
-
-    # Test parser with valid JSON
-    sample_json = """
-    {
-      "student_metadata": {
-        "name": "Jane Doe",
-        "roll_number": "CS-99",
-        "total_pages_processed": 1
-      },
-      "answers": [
-        {
-          "question_number": "1(a)",
-          "page_numbers": [1],
-          "verbatim_text": "Definition of momentum: $p = m \\\\times v$.",
-          "has_visuals": false,
-          "visual_descriptions": [],
-          "legibility_notes": null
-        }
-      ]
-    }
-    """
-    parsed = pipeline.parse_with_langchain(sample_json)
-    assert isinstance(parsed, ExtractionResult)
-    assert parsed.student_metadata.name == "Jane Doe"
-    assert len(parsed.answers) == 1
-    assert parsed.answers[0].question_number == "1(a)"
 
 def test_extraction_service_with_mocked_gemini(tmp_path, monkeypatch):
     # Setup mock Gemini service

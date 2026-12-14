@@ -19,7 +19,7 @@ from app.schemas import (
 )
 from app.services.evaluation_service import EvaluationService
 from app.services.pdf_service import PDFValidationError
-from app.services.student_service import compute_sheet_totals, resolve_effective_evaluation
+from app.services.student_service import _question_sort_key, compute_sheet_totals, resolve_effective_evaluation
 from app.utils.logging_config import logger
 from app.utils.retry import GeminiExtractionError
 
@@ -93,7 +93,8 @@ def _to_eval_item(ev: Evaluation) -> EvaluationItemResponse:
 
 def _to_sheet_detail(sheet: AnswerSheet) -> AnswerSheetDetailResponse:
     summary = _to_sheet_summary(sheet)
-    eval_items = [_to_eval_item(e) for e in (sheet.evaluations or [])]
+    sorted_evals = sorted(list(sheet.evaluations or []), key=_question_sort_key)
+    eval_items = [_to_eval_item(e) for e in sorted_evals]
     return AnswerSheetDetailResponse(
         **summary.model_dump(),
         extracted_data=sheet.extracted_data,

@@ -1,10 +1,13 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from unittest.mock import MagicMock, patch
+from cryptography.hazmat.primitives.asymmetric import rsa
 import jwt
 import pytest
 from fastapi import Depends
 from fastapi.testclient import TestClient
 
 from app.api.dependencies import require_student, require_teacher
+from app.config import settings
 from app.database import get_db
 from app.main import app
 from app.models import TeacherAccessCode, User
@@ -13,6 +16,7 @@ from app.services.auth_service import (
     decode_access_token,
     hash_password,
     verify_password,
+    verify_supabase_access_token,
 )
 
 
@@ -185,10 +189,25 @@ def test_register_and_login_teacher(auth_client):
         json={
             "email": "prof.sharma@college.edu",
             "password": "StrongPassword123",
+            "remember_me": True,
         },
     )
     assert login_resp.status_code == 200
     token = login_resp.json()["access_token"]
+    remember_claims = decode_access_token(token)
+
+    # Short-lived session when remember_me=False (12h vs 7d)
+    short_login = client.post(
+        "/api/auth/login",
+        json={
+            "email": "prof.sharma@college.edu",
+            "password": "StrongPassword123",
+            "remember_me": False,
+        },
+    )
+    assert short_login.status_code == 200
+    short_claims = decode_access_token(short_login.json()["access_token"])
+    assert (remember_claims["exp"] - remember_claims["iat"]) > (short_claims["exp"] - short_claims["iat"])
 
     # Access /api/auth/me with Bearer token
     me_resp = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
@@ -387,3 +406,150 @@ def test_teacher_unique_id_enforcement_and_management(auth_client):
     assert gen_resp.status_code == 201
     assert gen_resp.json()["code"] == "TCH-DEPT-2026"
     assert gen_resp.json()["is_used"] is False
+
+
+# ------------------------------------------------------------------------------
+# 4. Supabase Auth Token Verification & Exchange Tests
+# ------------------------------------------------------------------------------
+
+def test_verify_supabase_rs256_jwt_and_unverified_rejection(monkeypatch):
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_key = private_key.public_key()
+    monkeypatch.setattr(settings, "SUPABASE_URL", "https://demo-proj.supabase.co")
+
+    now = datetime.now(timezone.utc)
+    valid_token = jwt.encode(
+        {
+            "sub": "sb-uid-123",
+            "email": "Student@Gmail.com",
+            "iss": "https://demo-proj.supabase.co/auth/v1",
+            "aud": "authenticated",
+            "exp": now + timedelta(minutes=10),
+            "app_metadata": {"provider": "google"},
+            "user_metadata": {"full_name": "Ananya", "email_verified": True},
+        },
+        private_key,
+        algorithm="RS256",
+        headers={"kid": "kid-1"},
+    )
+    unverified_token = jwt.encode(
+        {
+            "sub": "sb-uid-456",
+            "email": "unverified@gmail.com",
+            "iss": "https://demo-proj.supabase.co/auth/v1",
+            "aud": "authenticated",
+            "exp": now + timedelta(minutes=10),
+            "app_metadata": {"provider": "email"},
+            "user_metadata": {"email_verified": False},
+        },
+        private_key,
+        algorithm="RS256",
+        headers={"kid": "kid-1"},
+    )
+
+    fake_jwk_client = MagicMock()
+    fake_jwk_client.get_signing_key_from_jwt.return_value = MagicMock(key=public_key)
+
+    with patch("app.services.auth_service._get_supabase_jwk_client", return_value=fake_jwk_client):
+        claims = verify_supabase_access_token(valid_token)
+        assert claims["supabase_uid"] == "sb-uid-123"
+        assert claims["email"] == "student@gmail.com"
+        assert claims["provider"] == "google"
+        assert claims["suggested_name"] == "Ananya"
+
+        with pytest.raises(PermissionError, match="verify your email"):
+            verify_supabase_access_token(unverified_token)
+
+
+def test_supabase_google_onboarding_teacher_guard_and_account_linking(auth_client):
+    client, fake_db = auth_client
+
+    # Pre-check teacher ID endpoint
+    assert client.post("/api/auth/verify-teacher-id", json={"teacher_unique_id": "TCH-TEST-001"}).status_code == 200
+    assert client.post("/api/auth/verify-teacher-id", json={"teacher_unique_id": "BAD-CODE"}).status_code == 403
+
+    # 1. New Google user without role -> returns needs_onboarding=True (no DB user created yet)
+    google_claims = {
+        "supabase_uid": "sb-google-1",
+        "email": "new.student@gmail.com",
+        "provider": "google",
+        "email_verified": True,
+        "suggested_name": "Meera",
+    }
+    with patch("app.api.auth_routes.verify_supabase_access_token", return_value=google_claims):
+        r1 = client.post("/api/auth/supabase", json={"access_token": "tok_1234567890"})
+        assert r1.status_code == 200
+        assert r1.json()["needs_onboarding"] is True
+        assert r1.json()["email"] == "new.student@gmail.com"
+        assert len(fake_db.users) == 0
+
+        # Cannot onboard as teacher without valid unified code
+        r_bad_t = client.post(
+            "/api/auth/supabase",
+            json={"access_token": "tok_1234567890", "role": "teacher", "teacher_unique_id": "WRONG"},
+        )
+        assert r_bad_t.status_code == 403
+
+        # Complete onboarding as student
+        r2 = client.post(
+            "/api/auth/supabase",
+            json={"access_token": "tok_1234567890", "role": "student", "name": "Meera Nair"},
+        )
+        assert r2.status_code == 200
+        b2 = r2.json()
+        assert b2["needs_onboarding"] is False
+        assert b2["user"]["role"] == "student"
+        assert b2["user"]["auth_provider"] == "google"
+        assert b2["user"]["email_verified"] is True
+
+    # Passwordless Google account rejects local password login cleanly (401, no crash)
+    pw_attempt = client.post(
+        "/api/auth/login",
+        json={"email": "new.student@gmail.com", "password": "anything"},
+    )
+    assert pw_attempt.status_code == 401
+
+    # 2. Existing legacy student signs in via verified Supabase token -> links UID without changing role
+    legacy_reg = client.post(
+        "/api/auth/register",
+        json={"email": "legacy@gmail.com", "name": "Legacy Student", "password": "LegacyPass123", "role": "student"},
+    )
+    assert legacy_reg.status_code == 201
+    legacy_id = legacy_reg.json()["user"]["id"]
+
+    link_claims = {
+        "supabase_uid": "sb-legacy-link-1",
+        "email": "legacy@gmail.com",
+        "provider": "google",
+        "email_verified": True,
+        "suggested_name": "Legacy Student",
+    }
+    with patch("app.api.auth_routes.verify_supabase_access_token", return_value=link_claims):
+        link_resp = client.post(
+            "/api/auth/supabase",
+            json={"access_token": "tok_1234567890", "role": "teacher", "teacher_unique_id": "TCH-TEST-001"},
+        )
+        assert link_resp.status_code == 200
+        linked_user = link_resp.json()["user"]
+        assert linked_user["id"] == legacy_id
+        assert linked_user["role"] == "student"  # Existing role must never escalate!
+        assert linked_user["email_verified"] is True
+
+    # Different supabase_uid attempting to claim the same email is rejected (409)
+    hijack_claims = {**link_claims, "supabase_uid": "sb-different-uid"}
+    with patch("app.api.auth_routes.verify_supabase_access_token", return_value=hijack_claims):
+        hijack_resp = client.post("/api/auth/supabase", json={"access_token": "tok_1234567890"})
+        assert hijack_resp.status_code == 409
+
+    # Legacy password login still works for existing linked user
+    legacy_login = client.post(
+        "/api/auth/login",
+        json={"email": "legacy@gmail.com", "password": "LegacyPass123"},
+    )
+    assert legacy_login.status_code == 200
+
+    # 3. Unverified email rejected (403) and expired token rejected (401)
+    with patch("app.api.auth_routes.verify_supabase_access_token", side_effect=PermissionError("Please verify your email.")):
+        assert client.post("/api/auth/supabase", json={"access_token": "tok_1234567890"}).status_code == 403
+    with patch("app.api.auth_routes.verify_supabase_access_token", side_effect=jwt.ExpiredSignatureError("expired")):
+        assert client.post("/api/auth/supabase", json={"access_token": "tok_1234567890"}).status_code == 401

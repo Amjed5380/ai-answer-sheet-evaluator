@@ -13,7 +13,29 @@ from app.utils.logging_config import logger
 
 
 _EXPLICIT_Q_MENTION = re.compile(
-    r"(?i)\b(?:question|ques\.?|q\.?)\s*(\d+)\s*(?:\(\s*([a-z0-9]{1,3})\s*\)|([a-z]))?\b"
+    r"(?i)\b(?:question|ques(?:t?ion)?|qest?ion|qn\.?|q\.?\s*no\.?|q\.?)\s*(?:#\s*)?(\d+)\s*"
+    r"(?:\(\s*([a-z0-9]{1,3})\s*\)|([a-z]))?\b"
+)
+_ORDINAL_NUM_MENTION = re.compile(
+    r"(?i)\b(\d{1,2})(?:st|nd|rd|th)\b(?:\s*\(\s*([a-z0-9]{1,3})\s*\))?"
+)
+_ORDINAL_WORDS = {
+    "first": "1",
+    "second": "2",
+    "third": "3",
+    "fourth": "4",
+    "fifth": "5",
+    "sixth": "6",
+    "seventh": "7",
+    "eighth": "8",
+    "ninth": "9",
+    "tenth": "10",
+    "eleventh": "11",
+    "twelfth": "12",
+}
+_ORDINAL_WORD_MENTION = re.compile(
+    r"(?i)\b(?:(" + "|".join(_ORDINAL_WORDS.keys()) + r")\s+(?:question|ques(?:t?ion)?|qest?ion|qn|q|one|answer)|"
+    r"(?:question|ques(?:t?ion)?|qest?ion|qn|q)\s+(" + "|".join(_ORDINAL_WORDS.keys()) + r"))\b"
 )
 _BARE_SUBQ_MENTION = re.compile(r"(?i)\b(\d+)\s*\(\s*([a-z0-9]{1,3})\s*\)")
 
@@ -61,18 +83,31 @@ def extract_mentioned_questions(
             seen.add((q_no, sub_q))
             found.append((q_no, sub_q))
 
+    hits_with_pos: List[Tuple[int, Tuple[str, str]]] = []
+
     for m in _EXPLICIT_Q_MENTION.finditer(message or ""):
         q_no = m.group(1)
         sub_q = (m.group(2) or m.group(3) or "").lower()
-        key = (q_no, sub_q)
-        if key not in seen:
-            seen.add(key)
-            found.append(key)
+        hits_with_pos.append((m.start(), (q_no, sub_q)))
+
+    for m in _ORDINAL_NUM_MENTION.finditer(message or ""):
+        q_no = m.group(1)
+        sub_q = (m.group(2) or "").lower()
+        hits_with_pos.append((m.start(), (q_no, sub_q)))
+
+    for m in _ORDINAL_WORD_MENTION.finditer(message or ""):
+        word = (m.group(1) or m.group(2) or "").lower()
+        q_no = _ORDINAL_WORDS.get(word)
+        if q_no:
+            hits_with_pos.append((m.start(), (q_no, "")))
 
     for m in _BARE_SUBQ_MENTION.finditer(message or ""):
         q_no = m.group(1)
         sub_q = (m.group(2) or "").lower()
-        key = (q_no, sub_q)
+        hits_with_pos.append((m.start(), (q_no, sub_q)))
+
+    hits_with_pos.sort(key=lambda item: item[0])
+    for _, key in hits_with_pos:
         if key not in seen:
             seen.add(key)
             found.append(key)
@@ -228,8 +263,8 @@ class TutorRetrievalService:
             except Exception as e:
                 logger.debug(f"Exact reference lookup failed for basket={basket_id}, q={q_no}: {e}")
 
-        # 2. Semantic similarity search across basket reference materials when needed
-        if len(collected) < 3:
+        # 2. Semantic similarity search across lecture notes (or all references only when no exact question hit was found)
+        if not collected:
             try:
                 sim_hits = vs.query_similar(
                     VectorStore.COLLECTION_REFERENCE_CHUNKS,
@@ -244,6 +279,22 @@ class TutorRetrievalService:
                         collected.append(item)
             except Exception as e:
                 logger.debug(f"Semantic reference query skipped for basket={basket_id}: {e}")
+        elif len(collected) < 3:
+            # Supplement focused question scheme only with supporting lecture_notes (avoid pulling unrelated Q rubrics)
+            try:
+                notes_hits = vs.query_similar(
+                    VectorStore.COLLECTION_REFERENCE_CHUNKS,
+                    query_text=message[:600],
+                    n_results=2,
+                    where={"basket_id": basket_id, "doc_type": "lecture_notes"},
+                )
+                for item in notes_hits:
+                    cid = str(item.get("id") or "")
+                    if cid and cid not in seen_ids:
+                        seen_ids.add(cid)
+                        collected.append(item)
+            except Exception as e:
+                logger.debug(f"Supporting lecture_notes query skipped for basket={basket_id}: {e}")
 
         citations: List[TutorSourceCitation] = []
         doc_type_labels = {
@@ -412,6 +463,15 @@ class TutorRetrievalService:
                         question_label=q.question_label,
                     )
                 )
+            if all_questions:
+                overview_bits = [
+                    f"Q{q.question_label}: {q.awarded_marks}/{q.max_marks}"
+                    for q in all_questions[:25]
+                ]
+                sections.append(
+                    "## All Questions Score Overview (Authoritative Labels)\n"
+                    + " | ".join(overview_bits)
+                )
         else:
             # Compact overview of all questions for overall/revision queries
             sections.append("## Examination Question-Wise Summary (Authoritative PostgreSQL Data)")
@@ -425,10 +485,11 @@ class TutorRetrievalService:
                     )
                 )
 
+        ref_targets = mentioned or [parse_question_label(q.question_label) for q in matched_items]
         ref_chunks, ref_citations = self._retrieve_reference_chunks(
             basket_id=sheet.basket_id,
             message=message,
-            target_questions=mentioned,
+            target_questions=ref_targets,
         )
         if ref_chunks:
             sections.append("## Retrieved Academic Reference Materials (Scoped to This Exam)")

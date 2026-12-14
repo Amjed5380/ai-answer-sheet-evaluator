@@ -251,7 +251,7 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
 
   if (loading) {
     return (
-      <div className="mx-auto max-w-7xl px-4 py-16 text-center text-slate-500">
+      <div className="w-full px-4 py-16 text-center text-slate-500 sm:px-6 lg:px-8">
         <Loader2 className="mx-auto h-6 w-6 animate-spin text-[#800020]" />
         <p className="mt-2 text-sm">Loading exam details...</p>
       </div>
@@ -259,7 +259,7 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
   }
 
   return (
-    <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
+    <div className="w-full px-4 py-6 sm:px-6 lg:px-8">
       {/* Breadcrumb & Exam Header */}
       <button
         type="button"

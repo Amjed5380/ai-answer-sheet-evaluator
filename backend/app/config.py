@@ -1,4 +1,3 @@
-import os
 from pathlib import Path
 from typing import Optional
 from pydantic import Field, field_validator
@@ -60,6 +59,7 @@ class Settings(BaseSettings):
     LLM_MODEL: str = Field(default="")
     LLM_FALLBACK_MODEL: str = Field(default="")
     LLM_FALLBACK_ENABLED: bool = Field(default=True)
+    GEMINI_FALLBACK_ENABLED: bool = Field(default=True)
     LLM_TIMEOUT_SECONDS: float = Field(default=90.0)
     LLM_MAX_RETRIES: int = Field(default=2)
     CHAT_MODEL: str = Field(default="")
@@ -72,6 +72,14 @@ class Settings(BaseSettings):
     JWT_EXPIRE_MINUTES: int = Field(default=60 * 24 * 7)  # 7 days
     COPY_FLAG_THRESHOLD: float = Field(default=15.0)
     MIN_ANSWER_WORDS: int = Field(default=15)
+
+    # ---------------------------------------------------------
+    # Supabase Auth Verification
+    # ---------------------------------------------------------
+    SUPABASE_URL: str = Field(default="")
+    VITE_SUPABASE_URL: str = Field(default="")
+    SUPABASE_JWT_SECRET: str = Field(default="")
+    SUPABASE_JWT_AUDIENCE: str = Field(default="authenticated")
 
     @field_validator("OUTPUT_DIR", "STORAGE_DIR", "CHROMA_DIR", mode="after")
     @classmethod
@@ -97,6 +105,16 @@ class Settings(BaseSettings):
             raise ValueError("JWT_SECRET is not configured in .env.")
         return secret
 
+    def get_supabase_url(self) -> str:
+        raw = self.SUPABASE_URL.strip() or self.VITE_SUPABASE_URL.strip()
+        url = raw.strip('"\'').rstrip("/")
+        if not url or "your-project-ref" in url:
+            raise ValueError(
+                "SUPABASE_URL is not configured in .env. "
+                "Please set SUPABASE_URL to your Supabase project URL."
+            )
+        return url
+
     def get_database_url(self) -> str:
         url = self.DATABASE_URL.strip().strip('"\'')
         if not url or "PASTE_YOUR_SUPABASE" in url:
@@ -117,6 +135,12 @@ class Settings(BaseSettings):
                 "OPENROUTER_API_KEY is not configured in .env. "
                 "Please add your OpenRouter API key to the .env file."
             )
+        return key
+
+    def get_gemini_api_key(self) -> Optional[str]:
+        key = self.GEMINI_API_KEY.strip().strip('"\'')
+        if not key or key in ("your_gemini_api_key_here", "your-gemini-api-key"):
+            return None
         return key
 
     def get_llm_model(self) -> str:

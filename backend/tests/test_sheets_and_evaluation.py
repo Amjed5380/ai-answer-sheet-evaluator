@@ -692,7 +692,7 @@ def test_evaluate_sheet_stream_sse_endpoint(sheet_api_env):
         status="fallback_success",
     )
 
-    def fake_question_stream(*args, **kwargs):
+    def fake_batch_stream(*args, **kwargs):
         assert kwargs.get("emit_raw_deltas") is False
         yield {"event": "model_started", "model": "nvidia/nemotron-3.5-lightning:free", "message": "Connecting..."}
         yield {
@@ -702,16 +702,22 @@ def test_evaluate_sheet_stream_sse_endpoint(sheet_api_env):
             "error_category": "rate_limit",
             "message": "Switching to fallback...",
         }
-        q_res = QuestionEvaluationOutput(
-            max_marks=5.0,
-            awarded_marks=4.0,
-            step_breakdown=[StepMarkItem(criterion="Layers", max_marks=5.0, awarded_marks=4.0)],
-            missing_points=["Transport layer port mapping"],
-            improvement_feedback="Include Transport layer port details.",
+        batch_res = BatchEvaluationOutput(
+            evaluations=[
+                SingleQuestionBatchEval(
+                    question_label=str(q_no),
+                    max_marks=5.0,
+                    awarded_marks=4.0,
+                    step_breakdown=[StepMarkItem(criterion="Layers", max_marks=5.0, awarded_marks=4.0)],
+                    missing_points=["Transport layer port mapping"],
+                    improvement_feedback="Include Transport layer port details.",
+                )
+                for q_no in range(1, 5)
+            ]
         )
-        yield {"event": "result", "result": q_res, "metadata": meta}
+        yield {"event": "result", "result": batch_res, "metadata": meta}
 
-    mock_llm.stream_json_with_metadata.side_effect = fake_question_stream
+    mock_llm.stream_json_with_metadata.side_effect = fake_batch_stream
 
     parsed_events = []
     with client.stream("POST", f"/api/sheets/{sheet_id}/evaluate/stream", headers=headers) as resp:
@@ -721,6 +727,7 @@ def test_evaluate_sheet_stream_sse_endpoint(sheet_api_env):
             if line.startswith("data:"):
                 parsed_events.append(json.loads(line[5:].strip()))
 
+    assert mock_llm.stream_json_with_metadata.call_count == 1
     event_names = [e["event"] for e in parsed_events]
     assert "evaluation_started" in event_names
     assert "question_started" in event_names
@@ -734,3 +741,99 @@ def test_evaluate_sheet_stream_sse_endpoint(sheet_api_env):
     completed_sheet = parsed_events[-1]["sheet"]
     assert completed_sheet["status"] == "evaluated"
     assert len(completed_sheet["evaluations"]) == 4
+
+
+def test_parallel_streaming_balanced_batches_and_batched_lecture_notes(tmp_path):
+    """Verify 18 attempted questions stream in 3 balanced parallel batches (6+6+6) and batch-embed lecture notes."""
+    import re
+    import threading
+    import time
+
+    db = InMemorySheetDB()
+    storage = LocalStorageProvider(base_dir=tmp_path / "storage")
+    vstore = VectorStore(chroma_dir=tmp_path / "chroma", embedding_provider=FakeEmbeddingProvider())
+    vstore.add_chunks(
+        VectorStore.COLLECTION_REFERENCE_CHUNKS,
+        chunks=[f"Lecture note chunk {i}" for i in range(1, 5)],
+        metadatas=[
+            {"basket_id": 60, "doc_id": f"note_{i}", "doc_type": "lecture_notes"}
+            for i in range(1, 5)
+        ],
+    )
+
+    answers = [
+        {
+            "question_number": str(i),
+            "page_numbers": [1],
+            "content_blocks": [{"type": "text", "text": f"Answer for question {i}."}],
+        }
+        for i in range(1, 19)
+    ]
+    sheet = AnswerSheet(
+        id=101,
+        basket_id=60,
+        pdf_path="dummy.pdf",
+        extracted_data={"student_metadata": {"total_pages_processed": 4}, "answers": answers},
+        status="extracted",
+    )
+    sheet.evaluations = []
+    db.sheets.append(sheet)
+
+    active_calls = 0
+    max_concurrent = 0
+    lock = threading.Lock()
+    batch_sizes_seen = []
+
+    def fake_stream(prompt, schema, system_prompt="", **kwargs):
+        nonlocal active_calls, max_concurrent
+        labels = re.findall(r"### Question Label: `([^`]+)`", prompt)
+        with lock:
+            batch_sizes_seen.append(len(labels))
+            active_calls += 1
+            if active_calls > max_concurrent:
+                max_concurrent = active_calls
+        yield {"event": "model_started", "model": "test-primary", "message": "Connecting..."}
+        time.sleep(0.08)
+        items = [
+            SingleQuestionBatchEval(
+                question_label=lbl,
+                max_marks=5.0,
+                awarded_marks=5.0,
+                improvement_feedback="",
+                confidence=0.95,
+            )
+            for lbl in labels
+        ]
+        meta = LLMExecutionMetadata(
+            primary_model="test-primary",
+            fallback_model="test-fallback",
+            model_used="test-primary",
+            fallback_activated=False,
+            fallback_reason=None,
+            attempts=1,
+            duration_seconds=0.08,
+            status="success",
+        )
+        with lock:
+            active_calls -= 1
+        yield {"event": "result", "result": BatchEvaluationOutput(evaluations=items), "metadata": meta}
+
+    mock_llm = MagicMock()
+    mock_llm.stream_json_with_metadata.side_effect = fake_stream
+
+    svc = EvaluationService(storage=storage, vector_store=vstore, llm_provider=mock_llm)
+    with patch.object(vstore, "query_similar_batch", wraps=vstore.query_similar_batch) as spy_batch_rag:
+        events = list(svc.evaluate_answer_sheet_stream(db=db, sheet=sheet, default_max_marks=5.0))
+
+    # Lecture notes similarity ran in ONE batched call instead of 18 separate calls
+    assert spy_batch_rag.call_count == 1
+    assert len(spy_batch_rag.call_args[1]["query_texts"]) == 18
+
+    # 18 questions -> 3 balanced batches of 6, run concurrently (max_concurrent > 1)
+    assert sorted(batch_sizes_seen) == [6, 6, 6]
+    assert max_concurrent >= 2
+    completed_ev = [e for e in events if e["event"] == "question_completed"]
+    assert len(completed_ev) == 18
+    assert events[-1]["event"] == "evaluation_completed"
+    assert events[-1]["total_awarded_marks"] == 90.0
+

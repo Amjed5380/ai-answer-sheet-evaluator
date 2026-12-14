@@ -1,13 +1,12 @@
 import os
 from pathlib import Path
 from fastapi import APIRouter, UploadFile, File, HTTPException, status
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import FileResponse
 from typing import List, Dict, Any
 
 from app.config import settings
 from app.schemas import ExtractionResponse, HealthResponse
 from app.services.pdf_service import PDFValidationError
-from app.services.gemini_service import GeminiService
 from app.services.extraction_service import ExtractionService
 from app.utils.retry import GeminiExtractionError
 from app.utils.logging_config import logger

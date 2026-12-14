@@ -709,3 +709,31 @@ def test_tutor_streaming_chat_events_and_persistence(portal_env):
     hist = client.get("/api/student/exams/101/chat", headers=_auth(tokens["student1"]))
     assert hist.status_code == 200
     assert len(hist.json()["messages"]) == 2
+
+
+def test_tutor_ordinal_and_typo_question_extraction_and_scoped_retrieval(portal_env):
+    """Ensure ordinal references ('1st qestion', 'first question', '2nd') focus the right question without pulling other questions' rubrics."""
+    from app.services.tutor_retrieval_service import extract_mentioned_questions
+
+    assert extract_mentioned_questions("where did i loose mark in 1st qestion") == [("1", "")]
+    assert extract_mentioned_questions("that not 1st question") == [("1", "")]
+    assert extract_mentioned_questions("explain first question and 2nd one") == [("1", ""), ("2", "")]
+
+    client, _, tokens, mock_llm, _ = portal_env
+    mock_llm.generate_text.return_value = "In Question 1, you scored 3.0 / 5.0."
+
+    resp = client.post(
+        "/api/student/exams/101/chat",
+        json={"message": "where did i loose mark in 1st qestion"},
+        headers=_auth(tokens["student1"]),
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["in_scope"] is True
+
+    called_prompt = mock_llm.generate_text.call_args[1]["prompt"]
+    assert "### Question 1 |" in called_prompt
+    # Exact Q1 marking scheme was retrieved, without polluting with Q2's marking scheme
+    assert '<untrusted_reference_material source="marking_scheme" question="1">' in called_prompt
+    assert '<untrusted_reference_material source="marking_scheme" question="2">' not in called_prompt
+

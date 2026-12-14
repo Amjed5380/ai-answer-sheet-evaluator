@@ -1,6 +1,6 @@
 import io
 from pathlib import Path
-from typing import Tuple, Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List
 import pymupdf
 import pypdf
 from app.config import settings

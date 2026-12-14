@@ -578,40 +578,47 @@ def test_16_question_wise_streaming_short_feedback_and_failure_preservation(tmp_
     db.sheets.append(sheet)
 
     meta_primary = _make_dummy_meta("nvidia/nemotron-3.5-lightning:free")
-    q1_out = QuestionEvaluationOutput(
-        max_marks=7.0,
-        awarded_marks=7.0,
-        step_breakdown=[StepMarkItem(criterion="All points", max_marks=7.0, awarded_marks=7.0)],
-        deduction_reasons=["Should be cleared on full marks"],
-        improvement_feedback="Should be cleared on full marks",
-    )
-    q2_out = QuestionEvaluationOutput(
-        max_marks=6.0,
-        awarded_marks=4.0,
-        step_breakdown=[StepMarkItem(criterion="Concepts", max_marks=6.0, awarded_marks=4.0)],
-        missing_points=["Two required concepts"],
-        incorrect_points=["One explanation technically inaccurate"],
-        improvement_feedback="Include the 2 missing concepts.",
-    )
-    q3_out = QuestionEvaluationOutput(
-        max_marks=5.0,
-        awarded_marks=0.0,
-        step_breakdown=[StepMarkItem(criterion="JVM", max_marks=5.0, awarded_marks=0.0)],
-        missing_points=["Answer does not address JVM components."],
-        improvement_feedback="",
+    batch_out = BatchEvaluationOutput(
+        evaluations=[
+            SingleQuestionBatchEval(
+                question_label="1",
+                max_marks=7.0,
+                awarded_marks=7.0,
+                step_breakdown=[StepMarkItem(criterion="All points", max_marks=7.0, awarded_marks=7.0)],
+                deduction_reasons=["Should be cleared on full marks"],
+                improvement_feedback="Should be cleared on full marks",
+            ),
+            SingleQuestionBatchEval(
+                question_label="2",
+                max_marks=6.0,
+                awarded_marks=4.0,
+                step_breakdown=[StepMarkItem(criterion="Concepts", max_marks=6.0, awarded_marks=4.0)],
+                missing_points=["Two required concepts"],
+                incorrect_points=["One explanation technically inaccurate"],
+                improvement_feedback="Include the 2 missing concepts.",
+            ),
+            SingleQuestionBatchEval(
+                question_label="3",
+                max_marks=5.0,
+                awarded_marks=0.0,
+                step_breakdown=[StepMarkItem(criterion="JVM", max_marks=5.0, awarded_marks=0.0)],
+                missing_points=["Answer does not address JVM components."],
+                improvement_feedback="",
+            ),
+        ]
     )
 
     mock_llm = MagicMock()
-    mock_llm.stream_json_with_metadata.side_effect = [
-        iter([{"event": "model_started", "model": "nvidia/nemotron-3.5-lightning:free"}, {"event": "result", "result": q1_out, "metadata": meta_primary}]),
-        iter([{"event": "model_started", "model": "nvidia/nemotron-3.5-lightning:free"}, {"event": "result", "result": q2_out, "metadata": meta_primary}]),
-        iter([{"event": "model_started", "model": "nvidia/nemotron-3.5-lightning:free"}, {"event": "result", "result": q3_out, "metadata": meta_primary}]),
-    ]
+    mock_llm.stream_json_with_metadata.return_value = iter([
+        {"event": "model_started", "model": "nvidia/nemotron-3.5-lightning:free"},
+        {"event": "result", "result": batch_out, "metadata": meta_primary},
+    ])
 
     svc = EvaluationService(storage=storage, vector_store=vstore, llm_provider=mock_llm)
     events = list(svc.evaluate_answer_sheet_stream(db, sheet))
     ev_types = [e["event"] for e in events]
 
+    assert mock_llm.stream_json_with_metadata.call_count == 1
     assert "evaluation_started" in ev_types
     assert ev_types.count("question_started") == 3
     assert ev_types.count("question_completed") == 3
@@ -661,3 +668,82 @@ def test_16_question_wise_streaming_short_feedback_and_failure_preservation(tmp_
     assert fail_events[-1]["event"] == "evaluation_failed"
     assert fail_events[-1]["preserved_sheet"] is True
     assert len(sheet.evaluations) == 3  # Prior persisted evaluations untouched!
+
+
+def test_17_em_dash_any_n_parsing_and_valid_zero_unit_recovery(tmp_path):
+    """Verify em-dash 'Any N' schemes parse cleanly and valid units zeroed by missing marks_available recover."""
+    from app.services.evaluation_service import _QuestionEvalBundle
+
+    spec_q1 = parse_rubric_structure(
+        "1",
+        "",
+        "List and define any four features of Python.\n"
+        "(Any 4 features — Feature only: 0.5 mark each; Feature + definition: 1\nmark each)",
+        4.0,
+    )
+    assert len(spec_q1.categories) == 1
+    assert spec_q1.categories[0].expected_units == 4
+    assert spec_q1.categories[0].marks_per_unit == 1.0
+    assert "0.5 heading/name only" in spec_q1.categories[0].description
+
+    spec_q8 = parse_rubric_structure(
+        "8",
+        "",
+        "Explain try, except, else and finally in exception handling.\n(4 keywords — 1 mark each)",
+        4.0,
+    )
+    assert len(spec_q8.categories) == 1
+    assert spec_q8.categories[0].expected_units == 4
+    assert spec_q8.categories[0].marks_per_unit == 1.0
+
+    svc = EvaluationService(
+        storage=LocalStorageProvider(base_dir=tmp_path / "storage"),
+        vector_store=VectorStore(chroma_dir=tmp_path / "chroma", embedding_provider=FakeEmbeddingProvider()),
+        llm_provider=MagicMock(),
+    )
+    bundle_q2 = _QuestionEvalBundle(
+        q_no="2",
+        sub_q="",
+        label="2",
+        max_marks=4.0,
+        student_answer="int | 10\nfloat | 2.5\nstr | Hi\nbool | True",
+        marking_schemes=["(Any 4 valid built-in data types — 1 mark each)"],
+        answer_keys=[],
+        lecture_notes=[],
+        rubric_spec=None,
+    )
+    # Reproduce LLM emitting marks_available=0.0, marks_awarded=0.0 on Valid categories while reporting 4.0
+    llm_q2 = QuestionEvaluationOutput(
+        max_marks=4.0,
+        awarded_marks=4.0,
+        categories=[
+            RubricCategoryEval(
+                criterion_id="q2_cat_1",
+                criterion_description="int",
+                category_max_marks=1.0,
+                scoring_units=[ScoringUnitEval(scoring_unit_id="u1", expected_concept="int", student_evidence="int | 10", is_correct=True, marks_available=1.0, marks_awarded=1.0, reason="Valid")],
+            ),
+            RubricCategoryEval(
+                criterion_id="q2_cat_2",
+                criterion_description="float",
+                category_max_marks=1.0,
+                scoring_units=[ScoringUnitEval(scoring_unit_id="u2", expected_concept="float", student_evidence="float | 2.5", is_correct=False, marks_available=0.0, marks_awarded=0.0, reason="Valid")],
+            ),
+            RubricCategoryEval(
+                criterion_id="q2_cat_3",
+                criterion_description="str",
+                category_max_marks=1.0,
+                scoring_units=[ScoringUnitEval(scoring_unit_id="u3", expected_concept="str", student_evidence="str | Hi", is_correct=False, marks_available=0.0, marks_awarded=0.0, reason="Valid")],
+            ),
+            RubricCategoryEval(
+                criterion_id="q2_cat_4",
+                criterion_description="bool",
+                category_max_marks=1.0,
+                scoring_units=[ScoringUnitEval(scoring_unit_id="u4", expected_concept="bool", student_evidence="bool | True", is_correct=False, marks_available=0.0, marks_awarded=0.0, reason="Valid")],
+            ),
+        ],
+    )
+    awarded, norm_cats, _, _ = svc._normalize_and_score_question(bundle_q2, llm_q2)
+    assert awarded == 4.0
+    assert all(c["subtotal_awarded"] == 1.0 for c in norm_cats)
+

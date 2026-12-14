@@ -2,9 +2,12 @@ import json
 import time
 import random
 import re
+import threading
 from dataclasses import dataclass
 from typing import Type, TypeVar, Optional, Any, Tuple, Iterator, Dict
 from pydantic import BaseModel, ValidationError
+from google import genai
+from google.genai import types
 from openai import (
     OpenAI,
     RateLimitError,
@@ -20,6 +23,47 @@ from app.config import settings
 from app.utils.logging_config import logger
 
 T = TypeVar("T", bound=BaseModel)
+
+
+def _compact_json_schema(
+    node: Any,
+    defs: Optional[Dict[str, Any]] = None,
+    is_properties_map: bool = False,
+    seen_refs: Optional[set] = None,
+) -> Any:
+    """Inline $defs/$ref and strip verbose Pydantic metadata while preserving JSON Schema types & required fields."""
+    if defs is None and isinstance(node, dict):
+        defs = node.get("$defs") or {}
+    if seen_refs is None:
+        seen_refs = set()
+
+    if isinstance(node, dict):
+        if not is_properties_map and "$ref" in node and isinstance(node["$ref"], str):
+            ref_name = node["$ref"].rsplit("/", 1)[-1]
+            if ref_name in defs and ref_name not in seen_refs:
+                return _compact_json_schema(
+                    defs[ref_name],
+                    defs=defs,
+                    is_properties_map=False,
+                    seen_refs=seen_refs | {ref_name},
+                )
+        compacted = {}
+        for k, v in node.items():
+            if not is_properties_map and k in ("title", "description", "default", "$defs"):
+                continue
+            compacted[k] = _compact_json_schema(
+                v,
+                defs=defs,
+                is_properties_map=(not is_properties_map and k == "properties"),
+                seen_refs=seen_refs,
+            )
+        return compacted
+    if isinstance(node, list):
+        return [
+            _compact_json_schema(item, defs=defs, is_properties_map=False, seen_refs=seen_refs)
+            for item in node
+        ]
+    return node
 
 
 @dataclass
@@ -62,6 +106,9 @@ class LLMProvider:
         base_delay: float = 1.5,
         timeout: Optional[float] = None,
         fallback_enabled: Optional[bool] = None,
+        gemini_api_key: Optional[str] = None,
+        gemini_model: Optional[str] = None,
+        gemini_fallback_enabled: Optional[bool] = None,
     ):
         self._api_key = api_key
         self.base_url = base_url or settings.OPENROUTER_BASE_URL
@@ -71,29 +118,87 @@ class LLMProvider:
         self.fallback_enabled = (
             fallback_enabled if fallback_enabled is not None else settings.LLM_FALLBACK_ENABLED
         )
+        self._gemini_api_key = gemini_api_key
+        self.gemini_model = gemini_model or settings.GEMINI_MODEL
+        if gemini_fallback_enabled is not None:
+            self.gemini_fallback_enabled = gemini_fallback_enabled
+        else:
+            # Auto-enable Gemini fallback in production (when using settings OpenRouter key)
+            # or when a caller explicitly passes gemini_api_key, keeping OpenRouter-only
+            # mock unit tests isolated.
+            self.gemini_fallback_enabled = bool(
+                settings.GEMINI_FALLBACK_ENABLED
+                and (self._api_key is None or self._gemini_api_key is not None)
+            )
         self._client: Optional[OpenAI] = None
+        self._gemini_client: Optional[genai.Client] = None
+        self._lock = threading.Lock()
+        self._thread_local = threading.local()
         self.last_metadata: Optional[LLMExecutionMetadata] = None
         self._last_structured_mode: str = "json_object"
+
+    def _get_structured_mode(self) -> str:
+        return getattr(self._thread_local, "structured_mode", self._last_structured_mode)
+
+    def _set_structured_mode(self, mode: str) -> None:
+        self._thread_local.structured_mode = mode
+        self._last_structured_mode = mode
+
+    def _set_metadata(self, meta: LLMExecutionMetadata) -> LLMExecutionMetadata:
+        self._thread_local.last_metadata = meta
+        self.last_metadata = meta
+        return meta
 
     def _get_api_key(self) -> str:
         if self._api_key:
             return self._api_key
         return settings.get_openrouter_api_key()
 
+    def _get_gemini_api_key(self) -> Optional[str]:
+        if self._gemini_api_key is not None:
+            return self._gemini_api_key or None
+        return settings.get_gemini_api_key()
+
+    def _can_use_gemini_fallback(self) -> bool:
+        return bool(self.gemini_fallback_enabled and self._get_gemini_api_key())
+
+    @property
+    def gemini_client(self) -> genai.Client:
+        """Lazy-initialized thread-safe Gemini client used for fallback."""
+        if self._gemini_client is None:
+            with self._lock:
+                if self._gemini_client is None:
+                    api_key = self._get_gemini_api_key()
+                    if not api_key:
+                        raise ValueError("GEMINI_API_KEY is not configured for fallback.")
+                    self._gemini_client = genai.Client(api_key=api_key)
+        return self._gemini_client
+
+    @staticmethod
+    def _is_daily_quota_error(error: Exception) -> bool:
+        """Detect OpenRouter daily free-tier pool exhaustion that retries cannot clear."""
+        msg = str(error).lower()
+        return (
+            "free-models-per-day" in msg
+            or "daily_limit" in msg
+            or "free_daily_limit" in msg
+        )
+
     @property
     def client(self) -> OpenAI:
-        if self._client is None:
-            key = self._get_api_key()
-            self._client = OpenAI(
-                api_key=key,
-                base_url=self.base_url,
-                timeout=self.timeout,
-                default_headers={
-                    "HTTP-Referer": "http://localhost:8000",
-                    "X-Title": "AI Answer Sheet Evaluator",
-                },
-            )
-        return self._client
+        with self._lock:
+            if self._client is None:
+                key = self._get_api_key()
+                self._client = OpenAI(
+                    api_key=key,
+                    base_url=self.base_url,
+                    timeout=self.timeout,
+                    default_headers={
+                        "HTTP-Referer": "http://localhost:8000",
+                        "X-Title": "AI Answer Sheet Evaluator",
+                    },
+                )
+            return self._client
 
     def _is_eligible_for_fallback(self, error: Exception) -> Tuple[bool, str]:
         """
@@ -160,7 +265,7 @@ class LLMProvider:
         """
         use_reasoning_opt = suppress_reasoning
         use_response_format = response_format is not None
-        self._last_structured_mode = "json_object" if use_response_format else "prompt_json"
+        self._set_structured_mode("json_object" if use_response_format else "prompt_json")
 
         for attempt in range(1, self.max_retries + 3):
             try:
@@ -186,7 +291,7 @@ class LLMProvider:
                 if use_response_format and ("response_format" in err_low or "json_object" in err_low or "json mode" in err_low):
                     logger.warning(f"Model '{model}' does not support response_format json_object ({e}); retrying with prompt-enforced JSON.")
                     use_response_format = False
-                    self._last_structured_mode = "prompt_json"
+                    self._set_structured_mode("prompt_json")
                     continue
                 status_code = getattr(e, "status_code", None)
                 logger.error(
@@ -209,7 +314,7 @@ class LLMProvider:
                     isinstance(e, (RateLimitError, InternalServerError, APIConnectionError, APITimeoutError))
                     or (status_code and (status_code == 429 or status_code >= 500))
                 )
-                if is_retryable and attempt < self.max_retries:
+                if is_retryable and attempt < self.max_retries and not self._is_daily_quota_error(e):
                     delay = min(self.base_delay * (2 ** (attempt - 1)) + random.uniform(0.1, 0.5), 30.0)
                     logger.warning(
                         f"LLM API transient error on model '{model}' (status={status_code}): {e}. "
@@ -299,10 +404,12 @@ class LLMProvider:
         schema: Type[T],
         system_prompt: str = "",
     ) -> Tuple[str, list]:
-        """Build system+user message list enforcing JSON adherence to a compact Pydantic schema."""
-        schema_json = json.dumps(schema.model_json_schema(), separators=(",", ":"))
+        """Build system+user message list enforcing compact single-line JSON adherence."""
+        compact_schema = _compact_json_schema(schema.model_json_schema())
+        schema_json = json.dumps(compact_schema, separators=(",", ":"))
         json_instruction = (
-            f"\n\nRespond with ONLY valid JSON adhering to this schema:\n"
+            "\n\nRespond with ONLY valid JSON adhering to this schema "
+            "(return a JSON data object, never wrap inside 'properties' or 'items'):\n"
             f"{schema_json}"
         )
         combined_system = (system_prompt + json_instruction).strip()
@@ -333,6 +440,27 @@ class LLMProvider:
             },
         ]
 
+    @staticmethod
+    def _unwrap_schema_artifacts(obj: Any) -> Any:
+        """Unwrap accidental JSON-Schema wrappers ('properties' / 'items') emitted by lightweight models."""
+        if isinstance(obj, list):
+            return [LLMProvider._unwrap_schema_artifacts(item) for item in obj]
+        if isinstance(obj, dict):
+            if (
+                "properties" in obj
+                and isinstance(obj["properties"], dict)
+                and set(obj.keys()) <= {"properties", "required", "type", "title", "description"}
+            ):
+                return LLMProvider._unwrap_schema_artifacts(obj["properties"])
+            if (
+                "items" in obj
+                and isinstance(obj["items"], list)
+                and set(obj.keys()) <= {"items", "type", "title", "description"}
+            ):
+                return LLMProvider._unwrap_schema_artifacts(obj["items"])
+            return {k: LLMProvider._unwrap_schema_artifacts(v) for k, v in obj.items()}
+        return obj
+
     def _validate_or_raise_repair_error(
         self,
         model: str,
@@ -342,7 +470,16 @@ class LLMProvider:
     ) -> T:
         cleaned = self._extract_json_text(raw_output)
         try:
-            return schema.model_validate_json(cleaned)
+            parsed_obj = json.loads(cleaned)
+            if (
+                isinstance(parsed_obj, dict)
+                and "properties" in parsed_obj
+                and isinstance(parsed_obj["properties"], dict)
+                and "properties" not in schema.model_fields
+            ):
+                parsed_obj = parsed_obj["properties"]
+            parsed_obj = self._unwrap_schema_artifacts(parsed_obj)
+            return schema.model_validate(parsed_obj)
         except (ValidationError, json.JSONDecodeError) as err:
             if is_repaired:
                 logger.error(f"Model '{model}' failed schema validation after self-repair attempt: {err}")
@@ -389,6 +526,124 @@ class LLMProvider:
                 response_format={"type": "json_object"},
             )
             return self._validate_or_raise_repair_error(model, schema, repaired_output, is_repaired=True), attempts_used
+
+    @staticmethod
+    def _build_gemini_contents(messages: list) -> Tuple[Optional[str], list]:
+        """Convert OpenAI-style chat messages into Gemini (system_instruction, contents)."""
+        system_parts: list[str] = []
+        contents: list[types.Content] = []
+        for msg in messages:
+            role = (msg.get("role") or "user").lower()
+            text = str(msg.get("content") or "")
+            if role == "system":
+                if text:
+                    system_parts.append(text)
+            else:
+                gemini_role = "model" if role == "assistant" else "user"
+                contents.append(
+                    types.Content(
+                        role=gemini_role,
+                        parts=[types.Part.from_text(text=text)],
+                    )
+                )
+        system_instruction = "\n\n".join(system_parts) if system_parts else None
+        if not contents:
+            contents = [types.Content(role="user", parts=[types.Part.from_text(text="")])]
+        return system_instruction, contents
+
+    def _gemini_generate_json(
+        self,
+        prompt: str,
+        schema: Type[T],
+        system_prompt: str = "",
+        temperature: float = 0.0,
+    ) -> Tuple[T, int]:
+        """Execute structured JSON generation using Gemini as fallback, with 1 self-repair turn."""
+        combined_system, messages = self._build_json_messages(prompt, schema, system_prompt)
+        user_text = str(messages[-1]["content"])
+
+        def _invoke(contents: Any, sys_inst: Optional[str]) -> str:
+            try:
+                self._set_structured_mode("gemini_json_schema")
+                resp = self.gemini_client.models.generate_content(
+                    model=self.gemini_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        temperature=temperature,
+                        response_mime_type="application/json",
+                        response_schema=schema,
+                        system_instruction=sys_inst or None,
+                    ),
+                )
+                return resp.text or ""
+            except Exception as schema_err:
+                err_low = str(schema_err).lower()
+                if "invalid_argument" in err_low or "response_schema" in err_low or "schema" in err_low or "400" in err_low:
+                    logger.warning(
+                        f"Gemini '{self.gemini_model}' rejected response_schema ({schema_err}); "
+                        f"retrying with response_mime_type='application/json'..."
+                    )
+                    self._set_structured_mode("gemini_json_object")
+                    resp = self.gemini_client.models.generate_content(
+                        model=self.gemini_model,
+                        contents=contents,
+                        config=types.GenerateContentConfig(
+                            temperature=temperature,
+                            response_mime_type="application/json",
+                            system_instruction=sys_inst or None,
+                        ),
+                    )
+                    return resp.text or ""
+                raise
+
+        attempts_used = 1
+        raw_output = _invoke(user_text, combined_system)
+        try:
+            return self._validate_or_raise_repair_error(self.gemini_model, schema, raw_output), attempts_used
+        except (ValidationError, json.JSONDecodeError) as err1:
+            logger.warning(
+                f"Gemini fallback '{self.gemini_model}' produced invalid JSON for {schema.__name__}: {err1}. "
+                f"Attempting 1 self-repair turn..."
+            )
+            attempts_used += 1
+            repair_messages = self._build_repair_messages(combined_system, prompt, raw_output, err1)
+            sys_inst, contents = self._build_gemini_contents(repair_messages)
+            repaired_output = _invoke(contents, sys_inst)
+            return (
+                self._validate_or_raise_repair_error(
+                    self.gemini_model, schema, repaired_output, is_repaired=True
+                ),
+                attempts_used,
+            )
+
+    def _gemini_generate_text(self, messages: list, temperature: float = 0.0) -> str:
+        """Generate plain text using Gemini as fallback."""
+        sys_inst, contents = self._build_gemini_contents(messages)
+        resp = self.gemini_client.models.generate_content(
+            model=self.gemini_model,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                temperature=temperature,
+                system_instruction=sys_inst,
+            ),
+        )
+        return resp.text or ""
+
+    def _gemini_stream_text(self, messages: list, temperature: float = 0.0) -> Iterator[str]:
+        """Stream plain text chunks using Gemini as fallback."""
+        sys_inst, contents = self._build_gemini_contents(messages)
+        stream = self.gemini_client.models.generate_content_stream(
+            model=self.gemini_model,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                temperature=temperature,
+                system_instruction=sys_inst,
+            ),
+        )
+        for chunk in stream:
+            text = getattr(chunk, "text", None) or ""
+            if text:
+                yield text
 
     def _stream_single_model_json(
         self,
@@ -503,18 +758,20 @@ class LLMProvider:
                 temperature=temperature,
             )
             duration = round(time.time() - start_time, 3)
-            self.last_metadata = LLMExecutionMetadata(
-                primary_model=primary,
-                fallback_model=fallback,
-                model_used=primary,
-                fallback_activated=False,
-                fallback_reason=None,
-                attempts=attempts,
-                duration_seconds=duration,
-                status="success",
-                error_category=None,
-                fallback_enabled=self.fallback_enabled,
-                structured_output_mode=self._last_structured_mode,
+            self._set_metadata(
+                LLMExecutionMetadata(
+                    primary_model=primary,
+                    fallback_model=fallback,
+                    model_used=primary,
+                    fallback_activated=False,
+                    fallback_reason=None,
+                    attempts=attempts,
+                    duration_seconds=duration,
+                    status="success",
+                    error_category=None,
+                    fallback_enabled=self.fallback_enabled,
+                    structured_output_mode=self._get_structured_mode(),
+                )
             )
             logger.info(
                 f"LLM evaluation succeeded on primary model '{primary}' "
@@ -528,18 +785,20 @@ class LLMProvider:
             # Fail-fast: Do not attempt fallback if error is not eligible
             if not is_eligible:
                 duration = round(time.time() - start_time, 3)
-                self.last_metadata = LLMExecutionMetadata(
-                    primary_model=primary,
-                    fallback_model=fallback,
-                    model_used=primary,
-                    fallback_activated=False,
-                    fallback_reason=None,
-                    attempts=1,
-                    duration_seconds=duration,
-                    status="failed",
-                    error_category=error_cat,
-                    fallback_enabled=self.fallback_enabled,
-                    structured_output_mode=self._last_structured_mode,
+                self._set_metadata(
+                    LLMExecutionMetadata(
+                        primary_model=primary,
+                        fallback_model=fallback,
+                        model_used=primary,
+                        fallback_activated=False,
+                        fallback_reason=None,
+                        attempts=1,
+                        duration_seconds=duration,
+                        status="failed",
+                        error_category=error_cat,
+                        fallback_enabled=self.fallback_enabled,
+                        structured_output_mode=self._get_structured_mode(),
+                    )
                 )
                 logger.error(
                     f"Primary model '{primary}' failed with fail-fast error ({error_cat}). "
@@ -547,73 +806,121 @@ class LLMProvider:
                 )
                 raise primary_error
 
-            # If fallback is explicitly disabled or no distinct fallback is configured, raise cleanly
-            if not self.fallback_enabled or not fallback or fallback == primary:
+            # If neither OpenRouter fallback nor Gemini fallback is available, raise cleanly
+            can_openrouter = bool(self.fallback_enabled and fallback and fallback != primary)
+            can_gemini = self._can_use_gemini_fallback()
+            if not can_openrouter and not can_gemini:
                 duration = round(time.time() - start_time, 3)
                 disabled_msg = (
                     "Fallback disabled via LLM_FALLBACK_ENABLED=false"
                     if not self.fallback_enabled
                     else f"No distinct fallback model configured (fallback={fallback})"
                 )
-                self.last_metadata = LLMExecutionMetadata(
-                    primary_model=primary,
-                    fallback_model=fallback,
-                    model_used=primary,
-                    fallback_activated=False,
-                    fallback_reason=disabled_msg,
-                    attempts=1,
-                    duration_seconds=duration,
-                    status="failed",
-                    error_category=error_cat,
-                    fallback_enabled=self.fallback_enabled,
-                    structured_output_mode=self._last_structured_mode,
+                self._set_metadata(
+                    LLMExecutionMetadata(
+                        primary_model=primary,
+                        fallback_model=fallback,
+                        model_used=primary,
+                        fallback_activated=False,
+                        fallback_reason=disabled_msg,
+                        attempts=1,
+                        duration_seconds=duration,
+                        status="failed",
+                        error_category=error_cat,
+                        fallback_enabled=self.fallback_enabled,
+                        structured_output_mode=self._get_structured_mode(),
+                    )
                 )
                 logger.error(
                     f"Primary model '{primary}' failed ({error_cat}: {primary_error}); {disabled_msg}."
                 )
                 raise primary_error
 
-            # Step 2: Activate Controlled Fallback
             fallback_reason = f"{error_cat}: {str(primary_error)}"
-            logger.warning(
-                f"⚠️ Primary model '{primary}' failed evaluation ({fallback_reason}). "
-                f"Activating fallback model '{fallback}' with identical rubric and prompt..."
-            )
+            skip_openrouter = self._is_daily_quota_error(primary_error) and can_gemini
+            last_fallback_model = fallback
+            last_fallback_error: Optional[Exception] = None
 
-            try:
-                fallback_result, fallback_attempts = self._execute_single_model_json(
-                    model=fallback,
-                    prompt=prompt,
-                    schema=schema,
-                    system_prompt=system_prompt,
-                    temperature=temperature,
+            if can_openrouter and not skip_openrouter:
+                logger.warning(
+                    f"⚠️ Primary model '{primary}' failed evaluation ({fallback_reason}). "
+                    f"Activating fallback model '{fallback}' with identical rubric and prompt..."
                 )
-                duration = round(time.time() - start_time, 3)
-                self.last_metadata = LLMExecutionMetadata(
-                    primary_model=primary,
-                    fallback_model=fallback,
-                    model_used=fallback,
-                    fallback_activated=True,
-                    fallback_reason=fallback_reason,
-                    attempts=fallback_attempts + 1,
-                    duration_seconds=duration,
-                    status="fallback_success",
-                    error_category=error_cat,
-                    fallback_enabled=self.fallback_enabled,
-                    structured_output_mode=self._last_structured_mode,
-                )
-                logger.info(
-                    f"✅ Fallback model '{fallback}' successfully completed evaluation "
-                    f"(schema={schema.__name__}, duration={duration}s)."
-                )
-                return fallback_result
+                try:
+                    fallback_result, fallback_attempts = self._execute_single_model_json(
+                        model=fallback,
+                        prompt=prompt,
+                        schema=schema,
+                        system_prompt=system_prompt,
+                        temperature=temperature,
+                    )
+                    duration = round(time.time() - start_time, 3)
+                    self._set_metadata(
+                        LLMExecutionMetadata(
+                            primary_model=primary,
+                            fallback_model=fallback,
+                            model_used=fallback,
+                            fallback_activated=True,
+                            fallback_reason=fallback_reason,
+                            attempts=fallback_attempts + 1,
+                            duration_seconds=duration,
+                            status="fallback_success",
+                            error_category=error_cat,
+                            fallback_enabled=self.fallback_enabled,
+                            structured_output_mode=self._get_structured_mode(),
+                        )
+                    )
+                    logger.info(
+                        f"✅ Fallback model '{fallback}' successfully completed evaluation "
+                        f"(schema={schema.__name__}, duration={duration}s)."
+                    )
+                    return fallback_result
+                except Exception as openrouter_fb_err:
+                    last_fallback_error = openrouter_fb_err
 
-            except Exception as fallback_error:
-                duration = round(time.time() - start_time, 3)
-                self.last_metadata = LLMExecutionMetadata(
+            if can_gemini:
+                last_fallback_model = self.gemini_model
+                logger.warning(
+                    f"⚠️ Activating Gemini fallback '{self.gemini_model}' for structured evaluation "
+                    f"({fallback_reason})..."
+                )
+                try:
+                    gemini_result, gemini_attempts = self._gemini_generate_json(
+                        prompt=prompt,
+                        schema=schema,
+                        system_prompt=system_prompt,
+                        temperature=temperature,
+                    )
+                    duration = round(time.time() - start_time, 3)
+                    self._set_metadata(
+                        LLMExecutionMetadata(
+                            primary_model=primary,
+                            fallback_model=self.gemini_model,
+                            model_used=self.gemini_model,
+                            fallback_activated=True,
+                            fallback_reason=fallback_reason,
+                            attempts=gemini_attempts + (2 if (can_openrouter and not skip_openrouter) else 1),
+                            duration_seconds=duration,
+                            status="fallback_success",
+                            error_category=error_cat,
+                            fallback_enabled=True,
+                            structured_output_mode=self._get_structured_mode(),
+                        )
+                    )
+                    logger.info(
+                        f"✅ Gemini fallback '{self.gemini_model}' completed evaluation "
+                        f"(schema={schema.__name__}, duration={duration}s)."
+                    )
+                    return gemini_result
+                except Exception as gemini_fb_err:
+                    last_fallback_error = gemini_fb_err
+
+            duration = round(time.time() - start_time, 3)
+            self._set_metadata(
+                LLMExecutionMetadata(
                     primary_model=primary,
-                    fallback_model=fallback,
-                    model_used=fallback,
+                    fallback_model=last_fallback_model,
+                    model_used=last_fallback_model,
                     fallback_activated=True,
                     fallback_reason=fallback_reason,
                     attempts=2,
@@ -621,16 +928,17 @@ class LLMProvider:
                     status="failed",
                     error_category=f"primary_{error_cat}_fallback_failed",
                     fallback_enabled=self.fallback_enabled,
-                    structured_output_mode=self._last_structured_mode,
+                    structured_output_mode=self._get_structured_mode(),
                 )
-                logger.error(
-                    f"❌ Both primary model '{primary}' and fallback model '{fallback}' failed evaluation. "
-                    f"Primary error: {primary_error} | Fallback error: {fallback_error}"
-                )
-                raise RuntimeError(
-                    f"Evaluation failed across both primary and fallback models. "
-                    f"Primary ('{primary}'): {primary_error} | Fallback ('{fallback}'): {fallback_error}"
-                ) from fallback_error
+            )
+            logger.error(
+                f"❌ Both primary model '{primary}' and fallback model '{last_fallback_model}' failed evaluation. "
+                f"Primary error: {primary_error} | Fallback error: {last_fallback_error}"
+            )
+            raise RuntimeError(
+                f"Evaluation failed across both primary and fallback models. "
+                f"Primary ('{primary}'): {primary_error} | Fallback ('{last_fallback_model}'): {last_fallback_error}"
+            ) from last_fallback_error
 
     def generate_json_with_metadata(
         self,
@@ -652,7 +960,8 @@ class LLMProvider:
             fallback_model=fallback_model,
             temperature=temperature,
         )
-        return result, self.last_metadata  # type: ignore
+        thread_meta = getattr(self._thread_local, "last_metadata", None) or self.last_metadata
+        return result, thread_meta  # type: ignore
 
     def stream_json_with_metadata(
         self,
@@ -693,25 +1002,29 @@ class LLMProvider:
                     yield ev
 
             duration = round(time.time() - start_time, 3)
-            self.last_metadata = LLMExecutionMetadata(
-                primary_model=primary,
-                fallback_model=fallback,
-                model_used=primary,
-                fallback_activated=False,
-                fallback_reason=None,
-                attempts=attempts,
-                duration_seconds=duration,
-                status="success",
-                error_category=None,
-                fallback_enabled=self.fallback_enabled,
-                structured_output_mode=self._last_structured_mode,
+            meta = self._set_metadata(
+                LLMExecutionMetadata(
+                    primary_model=primary,
+                    fallback_model=fallback,
+                    model_used=primary,
+                    fallback_activated=False,
+                    fallback_reason=None,
+                    attempts=attempts,
+                    duration_seconds=duration,
+                    status="success",
+                    error_category=None,
+                    fallback_enabled=self.fallback_enabled,
+                    structured_output_mode=self._get_structured_mode(),
+                )
             )
-            yield {"event": "result", "result": final_result, "metadata": self.last_metadata}
+            yield {"event": "result", "result": final_result, "metadata": meta}
             return
 
         except Exception as primary_error:
             is_eligible, error_cat = self._is_eligible_for_fallback(primary_error)
-            if not is_eligible or not self.fallback_enabled or not fallback or fallback == primary:
+            can_openrouter = bool(self.fallback_enabled and fallback and fallback != primary)
+            can_gemini = self._can_use_gemini_fallback()
+            if not is_eligible or (not can_openrouter and not can_gemini):
                 duration = round(time.time() - start_time, 3)
                 reason_note = (
                     None
@@ -722,18 +1035,20 @@ class LLMProvider:
                         else f"No distinct fallback model configured (fallback={fallback})"
                     )
                 )
-                self.last_metadata = LLMExecutionMetadata(
-                    primary_model=primary,
-                    fallback_model=fallback,
-                    model_used=primary,
-                    fallback_activated=False,
-                    fallback_reason=reason_note,
-                    attempts=1,
-                    duration_seconds=duration,
-                    status="failed",
-                    error_category=error_cat,
-                    fallback_enabled=self.fallback_enabled,
-                    structured_output_mode=self._last_structured_mode,
+                self._set_metadata(
+                    LLMExecutionMetadata(
+                        primary_model=primary,
+                        fallback_model=fallback,
+                        model_used=primary,
+                        fallback_activated=False,
+                        fallback_reason=reason_note,
+                        attempts=1,
+                        duration_seconds=duration,
+                        status="failed",
+                        error_category=error_cat,
+                        fallback_enabled=self.fallback_enabled,
+                        structured_output_mode=self._get_structured_mode(),
+                    )
                 )
                 logger.error(
                     f"Primary model '{primary}' failed streamed evaluation ({error_cat}: {primary_error}). "
@@ -742,57 +1057,119 @@ class LLMProvider:
                 raise primary_error
 
             fallback_reason = f"{error_cat}: {str(primary_error)}"
-            logger.warning(
-                f"⚠️ Primary model '{primary}' failed streamed evaluation ({fallback_reason}). "
-                f"Activating fallback model '{fallback}'..."
-            )
-            yield {
-                "event": "fallback",
-                "primary_model": primary,
-                "fallback_model": fallback,
-                "error_category": error_cat,
-                "message": f"Primary model '{primary}' unavailable ({error_cat}). Switching to fallback '{fallback}'...",
-            }
+            skip_openrouter = self._is_daily_quota_error(primary_error) and can_gemini
+            last_fallback_model = fallback
+            last_fallback_error: Optional[Exception] = None
 
-            try:
-                fallback_result = None
-                fallback_attempts = 1
-                for ev in self._stream_single_model_json(
-                    model=fallback,
-                    prompt=prompt,
-                    schema=schema,
-                    system_prompt=system_prompt,
-                    temperature=temperature,
-                    emit_raw_deltas=emit_raw_deltas,
-                ):
-                    if ev["event"] == "_model_result":
-                        fallback_result = ev["result"]
-                        fallback_attempts = ev["attempts"]
-                    else:
-                        yield ev
-
-                duration = round(time.time() - start_time, 3)
-                self.last_metadata = LLMExecutionMetadata(
-                    primary_model=primary,
-                    fallback_model=fallback,
-                    model_used=fallback,
-                    fallback_activated=True,
-                    fallback_reason=fallback_reason,
-                    attempts=fallback_attempts + 1,
-                    duration_seconds=duration,
-                    status="fallback_success",
-                    error_category=error_cat,
-                    fallback_enabled=self.fallback_enabled,
-                    structured_output_mode=self._last_structured_mode,
+            if can_openrouter and not skip_openrouter:
+                logger.warning(
+                    f"⚠️ Primary model '{primary}' failed streamed evaluation ({fallback_reason}). "
+                    f"Activating fallback model '{fallback}'..."
                 )
-                yield {"event": "result", "result": fallback_result, "metadata": self.last_metadata}
+                yield {
+                    "event": "fallback",
+                    "primary_model": primary,
+                    "fallback_model": fallback,
+                    "error_category": error_cat,
+                    "message": f"Primary model '{primary}' unavailable ({error_cat}). Switching to fallback '{fallback}'...",
+                }
 
-            except Exception as fallback_error:
-                duration = round(time.time() - start_time, 3)
-                self.last_metadata = LLMExecutionMetadata(
+                try:
+                    fallback_result = None
+                    fallback_attempts = 1
+                    for ev in self._stream_single_model_json(
+                        model=fallback,
+                        prompt=prompt,
+                        schema=schema,
+                        system_prompt=system_prompt,
+                        temperature=temperature,
+                        emit_raw_deltas=emit_raw_deltas,
+                    ):
+                        if ev["event"] == "_model_result":
+                            fallback_result = ev["result"]
+                            fallback_attempts = ev["attempts"]
+                        else:
+                            yield ev
+
+                    duration = round(time.time() - start_time, 3)
+                    meta = self._set_metadata(
+                        LLMExecutionMetadata(
+                            primary_model=primary,
+                            fallback_model=fallback,
+                            model_used=fallback,
+                            fallback_activated=True,
+                            fallback_reason=fallback_reason,
+                            attempts=fallback_attempts + 1,
+                            duration_seconds=duration,
+                            status="fallback_success",
+                            error_category=error_cat,
+                            fallback_enabled=self.fallback_enabled,
+                            structured_output_mode=self._get_structured_mode(),
+                        )
+                    )
+                    yield {"event": "result", "result": fallback_result, "metadata": meta}
+                    return
+                except Exception as openrouter_fb_err:
+                    last_fallback_error = openrouter_fb_err
+
+            if can_gemini:
+                last_fallback_model = self.gemini_model
+                logger.warning(
+                    f"⚠️ Activating Gemini fallback '{self.gemini_model}' for streamed evaluation "
+                    f"({fallback_reason})..."
+                )
+                yield {
+                    "event": "fallback",
+                    "primary_model": primary,
+                    "fallback_model": self.gemini_model,
+                    "error_category": error_cat,
+                    "message": f"Primary AI unavailable ({error_cat}). Switching to Gemini fallback '{self.gemini_model}'...",
+                }
+                yield {
+                    "event": "model_started",
+                    "model": self.gemini_model,
+                    "message": f"Connecting to {self.gemini_model}...",
+                }
+                yield {
+                    "event": "status",
+                    "stage": "generating_evaluation",
+                    "model": self.gemini_model,
+                    "message": f"Evaluating answer with {self.gemini_model}...",
+                }
+                try:
+                    gemini_result, gemini_attempts = self._gemini_generate_json(
+                        prompt=prompt,
+                        schema=schema,
+                        system_prompt=system_prompt,
+                        temperature=temperature,
+                    )
+                    duration = round(time.time() - start_time, 3)
+                    meta = self._set_metadata(
+                        LLMExecutionMetadata(
+                            primary_model=primary,
+                            fallback_model=self.gemini_model,
+                            model_used=self.gemini_model,
+                            fallback_activated=True,
+                            fallback_reason=fallback_reason,
+                            attempts=gemini_attempts + (2 if (can_openrouter and not skip_openrouter) else 1),
+                            duration_seconds=duration,
+                            status="fallback_success",
+                            error_category=error_cat,
+                            fallback_enabled=True,
+                            structured_output_mode=self._get_structured_mode(),
+                        )
+                    )
+                    yield {"event": "result", "result": gemini_result, "metadata": meta}
+                    return
+                except Exception as gemini_fb_err:
+                    last_fallback_error = gemini_fb_err
+
+            duration = round(time.time() - start_time, 3)
+            self._set_metadata(
+                LLMExecutionMetadata(
                     primary_model=primary,
-                    fallback_model=fallback,
-                    model_used=fallback,
+                    fallback_model=last_fallback_model,
+                    model_used=last_fallback_model,
                     fallback_activated=True,
                     fallback_reason=fallback_reason,
                     attempts=2,
@@ -800,12 +1177,13 @@ class LLMProvider:
                     status="failed",
                     error_category=f"primary_{error_cat}_fallback_failed",
                     fallback_enabled=self.fallback_enabled,
-                    structured_output_mode=self._last_structured_mode,
+                    structured_output_mode=self._get_structured_mode(),
                 )
-                raise RuntimeError(
-                    f"Evaluation failed across both primary and fallback models. "
-                    f"Primary ('{primary}'): {primary_error} | Fallback ('{fallback}'): {fallback_error}"
-                ) from fallback_error
+            )
+            raise RuntimeError(
+                f"Evaluation failed across both primary and fallback models. "
+                f"Primary ('{primary}'): {primary_error} | Fallback ('{last_fallback_model}'): {last_fallback_error}"
+            ) from last_fallback_error
 
     def generate_text(
         self,
@@ -852,38 +1230,67 @@ class LLMProvider:
 
         except Exception as primary_error:
             is_eligible, error_cat = self._is_eligible_for_fallback(primary_error)
-            if not is_eligible or not self.fallback_enabled or not fallback or fallback == primary:
+            can_openrouter = bool(self.fallback_enabled and fallback and fallback != primary)
+            can_gemini = self._can_use_gemini_fallback()
+            if not is_eligible or (not can_openrouter and not can_gemini):
                 raise primary_error
 
-            # Execute fallback
             fallback_reason = f"{error_cat}: {str(primary_error)}"
-            logger.warning(
-                f"Primary model '{primary}' failed text generation ({fallback_reason}). "
-                f"Activating fallback model '{fallback}'..."
-            )
+            skip_openrouter = self._is_daily_quota_error(primary_error) and can_gemini
+            last_fallback_model = fallback
+            last_fallback_error: Optional[Exception] = None
 
-            try:
-                content = self._call_completions_with_retry(
-                    model=fallback,
-                    messages=messages,
-                    temperature=temperature,
+            if can_openrouter and not skip_openrouter:
+                logger.warning(
+                    f"Primary model '{primary}' failed text generation ({fallback_reason}). "
+                    f"Activating fallback model '{fallback}'..."
                 )
-                duration = round(time.time() - start_time, 3)
-                self.last_metadata = LLMExecutionMetadata(
-                    primary_model=primary,
-                    fallback_model=fallback,
-                    model_used=fallback,
-                    fallback_activated=True,
-                    fallback_reason=fallback_reason,
-                    attempts=2,
-                    duration_seconds=duration,
-                    status="fallback_success",
+                try:
+                    content = self._call_completions_with_retry(
+                        model=fallback,
+                        messages=messages,
+                        temperature=temperature,
+                    )
+                    duration = round(time.time() - start_time, 3)
+                    self.last_metadata = LLMExecutionMetadata(
+                        primary_model=primary,
+                        fallback_model=fallback,
+                        model_used=fallback,
+                        fallback_activated=True,
+                        fallback_reason=fallback_reason,
+                        attempts=2,
+                        duration_seconds=duration,
+                        status="fallback_success",
+                    )
+                    return content
+                except Exception as openrouter_fb_err:
+                    last_fallback_error = openrouter_fb_err
+
+            if can_gemini:
+                last_fallback_model = self.gemini_model
+                logger.warning(
+                    f"Activating Gemini fallback '{self.gemini_model}' for text generation ({fallback_reason})..."
                 )
-                return content
-            except Exception as fallback_error:
-                raise RuntimeError(
-                    f"Text generation failed on primary ('{primary}') and fallback ('{fallback}'): {fallback_error}"
-                ) from fallback_error
+                try:
+                    content = self._gemini_generate_text(messages=messages, temperature=temperature)
+                    duration = round(time.time() - start_time, 3)
+                    self.last_metadata = LLMExecutionMetadata(
+                        primary_model=primary,
+                        fallback_model=self.gemini_model,
+                        model_used=self.gemini_model,
+                        fallback_activated=True,
+                        fallback_reason=fallback_reason,
+                        attempts=2 if skip_openrouter or not can_openrouter else 3,
+                        duration_seconds=duration,
+                        status="fallback_success",
+                    )
+                    return content
+                except Exception as gemini_fb_err:
+                    last_fallback_error = gemini_fb_err
+
+            raise RuntimeError(
+                f"Text generation failed on primary ('{primary}') and fallback ('{last_fallback_model}'): {last_fallback_error}"
+            ) from last_fallback_error
 
     def _stream_single_model_text(
         self,
@@ -960,42 +1367,84 @@ class LLMProvider:
 
         except Exception as primary_error:
             is_eligible, error_cat = self._is_eligible_for_fallback(primary_error)
-            if not is_eligible or not self.fallback_enabled or not fallback or fallback == primary:
+            can_openrouter = bool(self.fallback_enabled and fallback and fallback != primary)
+            can_gemini = self._can_use_gemini_fallback()
+            if not is_eligible or (not can_openrouter and not can_gemini):
                 raise primary_error
 
             fallback_reason = f"{error_cat}: {str(primary_error)}"
-            logger.warning(
-                f"Primary model '{primary}' failed streamed text generation ({fallback_reason}). "
-                f"Activating fallback model '{fallback}'..."
-            )
+            skip_openrouter = self._is_daily_quota_error(primary_error) and can_gemini
+            last_fallback_model = fallback
+            last_fallback_error: Optional[Exception] = None
+
             if emitted_any:
                 yield {"event": "reset"}
 
-            try:
-                final_text = ""
-                for ev in self._stream_single_model_text(
-                    model=fallback,
-                    messages=messages,
-                    temperature=temperature,
-                ):
-                    if ev["event"] == "_model_result":
-                        final_text = ev["text"]
-                    else:
-                        yield ev
-
-                duration = round(time.time() - start_time, 3)
-                self.last_metadata = LLMExecutionMetadata(
-                    primary_model=primary,
-                    fallback_model=fallback,
-                    model_used=fallback,
-                    fallback_activated=True,
-                    fallback_reason=fallback_reason,
-                    attempts=2,
-                    duration_seconds=duration,
-                    status="fallback_success",
+            if can_openrouter and not skip_openrouter:
+                logger.warning(
+                    f"Primary model '{primary}' failed streamed text generation ({fallback_reason}). "
+                    f"Activating fallback model '{fallback}'..."
                 )
-                yield {"event": "result", "text": final_text, "metadata": self.last_metadata}
-            except Exception as fallback_error:
-                raise RuntimeError(
-                    f"Text generation failed on primary ('{primary}') and fallback ('{fallback}'): {fallback_error}"
-                ) from fallback_error
+                fb_emitted = False
+                try:
+                    final_text = ""
+                    for ev in self._stream_single_model_text(
+                        model=fallback,
+                        messages=messages,
+                        temperature=temperature,
+                    ):
+                        if ev["event"] == "_model_result":
+                            final_text = ev["text"]
+                        else:
+                            if ev["event"] == "delta":
+                                fb_emitted = True
+                            yield ev
+
+                    duration = round(time.time() - start_time, 3)
+                    self.last_metadata = LLMExecutionMetadata(
+                        primary_model=primary,
+                        fallback_model=fallback,
+                        model_used=fallback,
+                        fallback_activated=True,
+                        fallback_reason=fallback_reason,
+                        attempts=2,
+                        duration_seconds=duration,
+                        status="fallback_success",
+                    )
+                    yield {"event": "result", "text": final_text, "metadata": self.last_metadata}
+                    return
+                except Exception as openrouter_fb_err:
+                    last_fallback_error = openrouter_fb_err
+                    if fb_emitted:
+                        yield {"event": "reset"}
+
+            if can_gemini:
+                last_fallback_model = self.gemini_model
+                logger.warning(
+                    f"Activating Gemini fallback '{self.gemini_model}' for streamed text ({fallback_reason})..."
+                )
+                try:
+                    chunks: list[str] = []
+                    for delta in self._gemini_stream_text(messages=messages, temperature=temperature):
+                        chunks.append(delta)
+                        yield {"event": "delta", "model": self.gemini_model, "delta": delta}
+                    final_text = "".join(chunks)
+                    duration = round(time.time() - start_time, 3)
+                    self.last_metadata = LLMExecutionMetadata(
+                        primary_model=primary,
+                        fallback_model=self.gemini_model,
+                        model_used=self.gemini_model,
+                        fallback_activated=True,
+                        fallback_reason=fallback_reason,
+                        attempts=2 if skip_openrouter or not can_openrouter else 3,
+                        duration_seconds=duration,
+                        status="fallback_success",
+                    )
+                    yield {"event": "result", "text": final_text, "metadata": self.last_metadata}
+                    return
+                except Exception as gemini_fb_err:
+                    last_fallback_error = gemini_fb_err
+
+            raise RuntimeError(
+                f"Text generation failed on primary ('{primary}') and fallback ('{last_fallback_model}'): {last_fallback_error}"
+            ) from last_fallback_error

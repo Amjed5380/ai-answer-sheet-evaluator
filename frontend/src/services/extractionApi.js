@@ -40,11 +40,3 @@ export async function extractPDF(file) {
 
   return data;
 }
-
-export async function listSavedResults() {
-  const res = await fetch(`${API_BASE_URL}/api/results`);
-  if (!res.ok) {
-    throw new Error('Failed to fetch saved results');
-  }
-  return await res.json();
-}

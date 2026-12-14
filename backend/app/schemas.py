@@ -406,6 +406,7 @@ class UserRegisterRequest(BaseModel):
 class UserLoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(..., min_length=1, max_length=72)
+    remember_me: bool = Field(default=True)
 
     @field_validator("email")
     @classmethod
@@ -421,13 +422,67 @@ class UserResponse(BaseModel):
     name: str
     role: str
     teacher_unique_id: Optional[str] = None
+    auth_provider: Optional[str] = "local"
+    email_verified: Optional[bool] = False
     created_at: Optional[datetime] = None
+
+    @field_validator("auth_provider", mode="before")
+    @classmethod
+    def default_auth_provider(cls, v: Optional[str]) -> str:
+        return v or "local"
+
+    @field_validator("email_verified", mode="before")
+    @classmethod
+    def default_email_verified(cls, v: Optional[bool]) -> bool:
+        return bool(v) if v is not None else False
 
 
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: UserResponse
+
+
+class TeacherIdVerifyRequest(BaseModel):
+    teacher_unique_id: str = Field(..., min_length=4, max_length=64)
+
+    @field_validator("teacher_unique_id")
+    @classmethod
+    def normalize_teacher_id_verify(cls, v: str) -> str:
+        return v.strip().upper()
+
+
+class SupabaseAuthExchangeRequest(BaseModel):
+    access_token: str = Field(..., min_length=10)
+    role: Optional[Literal["teacher", "student"]] = None
+    name: Optional[str] = Field(default=None, max_length=255)
+    teacher_unique_id: Optional[str] = Field(default=None, max_length=64)
+    remember_me: bool = Field(default=True)
+
+    @field_validator("name")
+    @classmethod
+    def clean_optional_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned or None
+
+    @field_validator("teacher_unique_id")
+    @classmethod
+    def normalize_teacher_id_exchange(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip().upper()
+        return cleaned or None
+
+
+class SupabaseAuthExchangeResponse(BaseModel):
+    needs_onboarding: bool = False
+    access_token: Optional[str] = None
+    token_type: str = "bearer"
+    user: Optional[UserResponse] = None
+    email: Optional[str] = None
+    suggested_name: Optional[str] = None
 
 
 class TeacherAccessCodeCreateRequest(BaseModel):
@@ -549,6 +604,11 @@ class ScoringUnitEval(BaseModel):
     reason: str = Field(default="", description="Brief note if partial/deducted, else 'Valid'")
     missing_or_incorrect: str = Field(default="", description="Specific missing or wrong concept if marks_awarded < marks_available")
 
+    @field_validator("student_evidence", "reason", "missing_or_incorrect", mode="before")
+    @classmethod
+    def _coerce_null_str(cls, v: Any) -> str:
+        return "" if v is None else str(v)
+
 
 class RubricCategoryEval(BaseModel):
     """One independent rubric category / subcriterion containing its independently scored units."""
@@ -590,6 +650,23 @@ class QuestionEvaluationOutput(BaseModel):
         description="Concise 1-2 line feedback when marks are deducted; empty '' or 'Full marks awarded.' when full marks.",
     )
     confidence: float = Field(default=0.9, ge=0.0, le=1.0)
+
+    @field_validator("improvement_feedback", mode="before")
+    @classmethod
+    def _coerce_null_fb(cls, v: Any) -> str:
+        return "" if v is None else str(v)
+
+    @field_validator(
+        "categories",
+        "step_breakdown",
+        "missing_points",
+        "incorrect_points",
+        "deduction_reasons",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_null_list(cls, v: Any) -> Any:
+        return [] if v is None else v
 
 
 class SingleQuestionBatchEval(QuestionEvaluationOutput):

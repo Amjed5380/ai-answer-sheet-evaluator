@@ -1,5 +1,7 @@
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+import math
+import queue
 import re
 import uuid
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -227,13 +229,36 @@ class EvaluationService:
         extraction_service: Optional[ExtractionService] = None,
         llm_provider: Optional[LLMProvider] = None,
         vector_store: Optional[VectorStore] = None,
-        batch_size: int = 8,
+        batch_size: int = 6,
+        max_workers: int = 3,
     ):
         self.storage = storage or get_storage_provider()
         self._extraction_service = extraction_service
         self._llm_provider = llm_provider
         self._vector_store = vector_store
         self.batch_size = max(1, batch_size)
+        self.max_workers = max(1, max_workers)
+
+    @staticmethod
+    def _split_balanced_batches(
+        items: List[_QuestionEvalBundle],
+        batch_size: int,
+    ) -> List[List[_QuestionEvalBundle]]:
+        """Split items into balanced batches of at most `batch_size` items."""
+        if not items:
+            return []
+        n = len(items)
+        if n <= batch_size:
+            return [items]
+        num_batches = math.ceil(n / batch_size)
+        q, r = divmod(n, num_batches)
+        batches: List[List[_QuestionEvalBundle]] = []
+        idx = 0
+        for b_idx in range(num_batches):
+            size = q + (1 if b_idx < r else 0)
+            batches.append(items[idx : idx + size])
+            idx += size
+        return batches
 
     @property
     def extraction_service(self) -> ExtractionService:
@@ -534,7 +559,7 @@ class EvaluationService:
         def _sort_key(k: Tuple[str, str]):
             return (0, int(k[0]), k[1]) if k[0].isdigit() else (1, k[0], k[1])
 
-        all_keys = ordered_keys + sorted(extra_ref_keys, key=_sort_key)
+        all_keys = sorted(dict.fromkeys(ordered_keys + extra_ref_keys), key=_sort_key)
 
         # Build RAG bundle for each question
         bundles: List[_QuestionEvalBundle] = []
@@ -584,29 +609,36 @@ class EvaluationService:
                 )
             )
 
-        # Prefetch lecture-notes RAG similarity in parallel across attempted questions when notes_pool > 2
+        # Prefetch lecture-notes RAG similarity in a single batched embedding + query call when notes_pool > 2
         if notes_pool and len(notes_pool) > 2:
             need_notes = [b for b in bundles if b.student_answer.strip()]
             if need_notes:
-                def _fetch_notes(bundle: _QuestionEvalBundle) -> List[str]:
-                    try:
-                        sim = self.vector_store.query_similar(
+                query_texts = [b.student_answer[:700] for b in need_notes]
+                try:
+                    if hasattr(self.vector_store, "query_similar_batch"):
+                        batch_sims = self.vector_store.query_similar_batch(
                             VectorStore.COLLECTION_REFERENCE_CHUNKS,
-                            query_text=bundle.student_answer[:900],
+                            query_texts=query_texts,
                             n_results=2,
                             where={"basket_id": basket_id, "doc_type": "lecture_notes"},
                         )
-                        return list(dict.fromkeys(r["text"] for r in sim))
-                    except Exception as e:
-                        logger.warning(f"Lecture notes similarity fallback triggered: {e}")
-                        return list(notes_pool[:2])
-
-                if len(need_notes) == 1:
-                    need_notes[0].lecture_notes = _fetch_notes(need_notes[0])
-                else:
-                    with ThreadPoolExecutor(max_workers=min(4, len(need_notes))) as pool:
-                        for b_item, notes_res in zip(need_notes, pool.map(_fetch_notes, need_notes)):
-                            b_item.lecture_notes = notes_res
+                    else:
+                        batch_sims = [
+                            self.vector_store.query_similar(
+                                VectorStore.COLLECTION_REFERENCE_CHUNKS,
+                                query_text=qt,
+                                n_results=2,
+                                where={"basket_id": basket_id, "doc_type": "lecture_notes"},
+                            )
+                            for qt in query_texts
+                        ]
+                    for b_item, sim in zip(need_notes, batch_sims):
+                        b_item.lecture_notes = list(dict.fromkeys(r["text"] for r in sim))
+                except Exception as e:
+                    logger.warning(f"Lecture notes similarity fallback triggered: {e}")
+                    fallback_notes = list(notes_pool[:2])
+                    for b_item in need_notes:
+                        b_item.lecture_notes = fallback_notes
 
         return bundles, general_rubrics
 
@@ -667,26 +699,20 @@ class EvaluationService:
         answer key, lecture notes, and student's structured answer.
         """
         system_prompt = (
-            "You are a fair, rigorous academic examiner grading a student's digitized answer sheet strictly "
-            "against the official Marking Scheme provided.\n\n"
-            "CONCISE RUBRIC-AWARE GRADING RULES:\n"
-            "1. Output ONLY valid JSON matching the schema—zero introductory prose.\n"
-            "2. Preserve the EXACT `question_label` (if batched) and official `max_marks`. Never invent criteria absent from the rubric.\n"
-            "3. Populate `categories` (`criterion_id`, `criterion_description`, `category_max_marks`, `scoring_units`) for every question:\n"
-            "   - Break the rubric into independent `scoring_units` (`scoring_unit_id` unique per question, never double-count).\n"
-            "   - Keep unit `reason` ultra-concise (e.g. 'Valid' or brief deduction note).\n"
-            "4. COMPARISON TABLES & MULTI-COLUMN ANSWERS:\n"
-            "   - Grade each column as its OWN separate category and each point inside each column as an independent `scoring_unit` (e.g. valid Column 1 point = 0.5 + valid Column 2 point = 0.5 -> 1.0 total per row). Deduct if placed under the wrong header.\n"
-            "5. LISTS, DEFINITIONS, SUBCRITERIA & DIAGRAMS:\n"
-            "   - Score each list item, subcriterion, diagram components, and directional connections (`Diagram Components` & `Diagram Connections`) independently per official weights and 'Any N' caps.\n"
-            "   - Accept semantically equivalent phrasing; give proportional partial credit where incomplete.\n"
-            "6. SHORT STRUCTURED FEEDBACK POLICY:\n"
-            "   - FULL MARKS (`awarded_marks == max_marks`): set `missing_points: []`, `incorrect_points: []`, `deduction_reasons: []`, `improvement_feedback: ''`.\n"
-            "   - PARTIAL / ZERO MARKS: list specific concise items in `missing_points` and `incorrect_points`, brief `deduction_reasons`, and 1-2 short actionable sentences in `improvement_feedback`.\n"
-            "7. Ignore crossed-out text `[struck: ...]`; never guess `[illegible]` or `[uncertain]`."
+            "You are a rigorous academic examiner grading digitized answers strictly against the official Marking Scheme.\n"
+            "RULES:\n"
+            "1. Output ONLY valid JSON `{\"evaluations\":[...]}` matching the schema. Include one entry for EVERY `question_label` in the prompt; preserve exact `question_label` and `max_marks`.\n"
+            "2. Grade via `categories` (`criterion_id`, `criterion_description`, `category_max_marks`, `scoring_units`). Omit `step_breakdown` (leave `[]`).\n"
+            "   - Keep unit strings tiny: `expected_concept` (<=5 words), `student_evidence` (<=6 words, omit if empty), `reason` ('Valid' or <=4 words), `missing_or_incorrect` (omit if awarded==available).\n"
+            "   - Never leave `marks_available`/`marks_awarded` as 0.0 on valid items.\n"
+            "3. Comparison tables: separate category per column, independent unit per point; deduct if wrong column or factually false.\n"
+            "4. Partial credit & lists: read every word (including comma lists like 'try, except, finally'); never mark written items 'Missing'. When a rubric splits heading=0.5 vs heading+definition=1.0 (or asks to Explain/Define): award FULL 1.0 if a valid brief meaning/purpose is given (e.g. 'def - defines function', 'r | Read', 'len -> gives length'), and award 0.5 if ONLY bare names/keywords/symbols appear without explanation (e.g. 'Simple', 'try, except, finally'). Respect 'Any N' caps and diagram connections.\n"
+            "5. Full marks (`awarded_marks==max_marks`): leave `missing_points`, `incorrect_points`, `deduction_reasons` as `[]` and `improvement_feedback` as `''`. Partial/zero: concise lists + 1 short feedback sentence.\n"
+            "6. Ignore `[struck: ...]`; never guess `[illegible]`."
         )
 
         sections: List[str] = []
+        needs_full_context = any(not b.marking_schemes for b in batch)
 
         exam_totals = {b.official_exam_total for b in batch if b.official_exam_total}
         if exam_totals:
@@ -694,8 +720,7 @@ class EvaluationService:
             sections.append(f"## Official Examination Total Marks: {total_val}")
 
         if general_rubrics:
-            needs_full = any(not b.marking_schemes for b in batch)
-            limit = 3500 if needs_full else 1200
+            limit = 2400 if needs_full_context else 600
             combined_general = "\n---\n".join(general_rubrics)[:limit]
             sections.append(f"## General Exam Valuation Scheme & Reference Key\n{combined_general}")
 
@@ -708,7 +733,8 @@ class EvaluationService:
                     dedup_notes.append(note)
 
         if dedup_notes:
-            notes_block = "\n---\n".join(dedup_notes)[:2200]
+            notes_limit = 1500 if needs_full_context else 900
+            notes_block = "\n---\n".join(dedup_notes)[:notes_limit]
             sections.append(f"## Supporting Lecture Notes (RAG Excerpts)\n{notes_block}")
 
         sections.append("## Questions & Student Answers to Evaluate")
@@ -776,14 +802,19 @@ class EvaluationService:
         if result.categories:
             seen_unit_ids = set()
             total_awarded_sum = 0.0
+            total_raw_units = max(1, sum(len(c.scoring_units) for c in result.categories))
+            valid_zero_entries: List[Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], float, float]] = []
 
             for c_idx, cat in enumerate(result.categories, 1):
                 cid = (cat.criterion_id or f"cat_{c_idx}").strip()
                 spec_match = spec_by_id.get(cid)
                 cat_max = float(spec_match.max_marks) if spec_match else max(0.0, float(cat.category_max_marks))
+                if cat_max <= 0.0 and official_q_max > 0:
+                    cat_max = round(official_q_max / len(result.categories), 2)
                 unit_cap = spec_match.expected_units if spec_match else None
 
                 unit_dicts: List[Dict[str, Any]] = []
+                step_dicts_for_cat: List[Dict[str, Any]] = []
                 cat_unit_sum = 0.0
                 kept_units = 0
 
@@ -798,12 +829,14 @@ class EvaluationService:
                     kept_units += 1
 
                     avail = max(0.0, float(unit.marks_available))
-                    if avail <= 0.0 and spec_match:
-                        if spec_match.marks_per_unit:
+                    if avail <= 0.0:
+                        if spec_match and spec_match.marks_per_unit:
                             avail = float(spec_match.marks_per_unit)
                         elif cat_max > 0 and len(cat.scoring_units) > 0:
                             denom = max(len(cat.scoring_units), unit_cap or 1)
                             avail = round(cat_max / denom, 2)
+                        elif official_q_max > 0:
+                            avail = round(official_q_max / total_raw_units, 2)
                     if spec_match and spec_match.marks_per_unit and avail > spec_match.marks_per_unit + 0.001:
                         avail = float(spec_match.marks_per_unit)
 
@@ -820,30 +853,81 @@ class EvaluationService:
                         "reason": unit.reason,
                         "missing_or_incorrect": unit.missing_or_incorrect,
                     }
+                    step_dict = {
+                        "criterion": f"{cat.criterion_description}: {unit.expected_concept}",
+                        "max_marks": round(avail, 2),
+                        "awarded_marks": awarded_u,
+                        "comment": unit.reason or unit.missing_or_incorrect or "",
+                    }
                     unit_dicts.append(u_dict)
-                    flat_steps.append(
-                        {
-                            "criterion": f"{cat.criterion_description}: {unit.expected_concept}",
-                            "max_marks": round(avail, 2),
-                            "awarded_marks": awarded_u,
-                            "comment": unit.reason or unit.missing_or_incorrect or "",
-                        }
+                    step_dicts_for_cat.append(step_dict)
+                    flat_steps.append(step_dict)
+
+                    looks_valid_zero = (
+                        awarded_u <= 0.0
+                        and avail > 0.0
+                        and (
+                            bool(unit.is_correct)
+                            or (
+                                (unit.reason or "").strip().lower().startswith("valid")
+                                and not (unit.missing_or_incorrect or "").strip()
+                                and bool((unit.student_evidence or "").strip())
+                            )
+                        )
                     )
+                    if looks_valid_zero:
+                        valid_zero_entries.append((u_dict, step_dict, {"cat_idx": len(norm_categories)}, cat_max, avail))
+
                     if awarded_u < avail and unit.missing_or_incorrect:
                         if unit.missing_or_incorrect not in derived_deductions:
                             derived_deductions.append(unit.missing_or_incorrect)
 
                 subtotal = round(min(cat_max, cat_unit_sum), 2) if unit_dicts else 0.0
                 total_awarded_sum += subtotal
-                norm_categories.append(
-                    {
-                        "criterion_id": cid,
-                        "criterion_description": cat.criterion_description,
-                        "category_max_marks": round(cat_max, 2),
-                        "subtotal_awarded": subtotal,
-                        "scoring_units": unit_dicts,
-                    }
+                norm_cat = {
+                    "criterion_id": cid,
+                    "criterion_description": cat.criterion_description,
+                    "category_max_marks": round(cat_max, 2),
+                    "subtotal_awarded": subtotal,
+                    "scoring_units": unit_dicts,
+                }
+                for entry in valid_zero_entries:
+                    if entry[2].get("cat_idx") == len(norm_categories):
+                        entry[2]["cat_ref"] = norm_cat
+                norm_categories.append(norm_cat)
+
+            # Recover valid scoring units only if the LLM left marks_available/marks_awarded at 0.0 on 'Valid' units
+            # despite reporting a higher total in result.awarded_marks.
+            llm_target = min(official_q_max, float(result.awarded_marks))
+            gap = round(llm_target - total_awarded_sum, 2)
+            if valid_zero_entries and gap > 0.0:
+                total_possible = sum(
+                    min(avail, max(0.0, cmax - holder["cat_ref"]["subtotal_awarded"]))
+                    for _, _, holder, cmax, avail in valid_zero_entries
+                    if "cat_ref" in holder
                 )
+                use_partial_half = (
+                    gap < total_possible
+                    and gap <= len(valid_zero_entries) * 0.5 + 0.001
+                    and abs(gap * 2 - round(gap * 2)) < 0.01
+                )
+                for u_dict, step_dict, holder, cmax, avail in valid_zero_entries:
+                    if gap <= 0.0 or "cat_ref" not in holder:
+                        break
+                    cat_ref = holder["cat_ref"]
+                    cat_room = round(max(0.0, cmax - cat_ref["subtotal_awarded"]), 2)
+                    cap_for_unit = min(avail, cat_room, gap)
+                    if use_partial_half:
+                        cap_for_unit = min(cap_for_unit, 0.5)
+                    add_val = round(cap_for_unit, 2)
+                    if add_val <= 0.0:
+                        continue
+                    u_dict["marks_awarded"] = add_val
+                    u_dict["is_correct"] = True
+                    step_dict["awarded_marks"] = add_val
+                    cat_ref["subtotal_awarded"] = round(cat_ref["subtotal_awarded"] + add_val, 2)
+                    total_awarded_sum = round(total_awarded_sum + add_val, 2)
+                    gap = round(gap - add_val, 2)
 
             clamped_awarded = round(max(0.0, min(total_awarded_sum, official_q_max)), 2)
         elif result.step_breakdown:
@@ -1146,10 +1230,10 @@ class EvaluationService:
             db, sheet, default_max_marks
         )
 
-        for start in range(0, len(attempted_bundles), self.batch_size):
-            batch = attempted_bundles[start : start + self.batch_size]
+        batches = self._split_balanced_batches(attempted_bundles, self.batch_size)
+        if len(batches) == 1:
+            batch = batches[0]
             sys_prompt, usr_prompt = self._build_batch_prompts(batch, general_rubrics)
-
             batch_output, meta = self.llm_provider.generate_json_with_metadata(
                 prompt=usr_prompt,
                 schema=BatchEvaluationOutput,
@@ -1158,6 +1242,23 @@ class EvaluationService:
             self._map_batch_results(
                 sheet.id, batch, batch_output, meta, general_rubrics, eval_by_label
             )
+        elif len(batches) > 1:
+            def _run_batch(batch_items: List[_QuestionEvalBundle]):
+                sys_prompt, usr_prompt = self._build_batch_prompts(batch_items, general_rubrics)
+                out, meta_res = self.llm_provider.generate_json_with_metadata(
+                    prompt=usr_prompt,
+                    schema=BatchEvaluationOutput,
+                    system_prompt=sys_prompt,
+                )
+                return batch_items, out, meta_res
+
+            with ThreadPoolExecutor(max_workers=min(self.max_workers, len(batches))) as pool:
+                futures = [pool.submit(_run_batch, b) for b in batches]
+                for fut in as_completed(futures):
+                    batch_items, batch_output, meta = fut.result()
+                    self._map_batch_results(
+                        sheet.id, batch_items, batch_output, meta, general_rubrics, eval_by_label
+                    )
 
         return self._finalize_evaluations(db, sheet, bundles, attempted_bundles, eval_by_label)
 
@@ -1198,6 +1299,49 @@ class EvaluationService:
             "duration_seconds": audit.get("duration_seconds"),
             "completed_count": completed_count,
             "total_questions": total_questions,
+        }
+
+    def _iter_question_events(
+        self,
+        bundle: _QuestionEvalBundle,
+        ev_row: Evaluation,
+        index: int,
+        completed_count: int,
+        total_q: int,
+        attempted: bool,
+        model_name: str,
+        start_message: str,
+    ) -> Iterator[Dict[str, Any]]:
+        """Yield normalized question_started -> question_completed -> question_feedback events."""
+        yield {
+            "event": "question_started",
+            "question_id": bundle.label,
+            "question_label": bundle.label,
+            "question_number": bundle.q_no,
+            "sub_question": bundle.sub_q or None,
+            "max_marks": float(bundle.max_marks),
+            "index": index,
+            "total_questions": total_q,
+            "attempted": attempted,
+            "model": model_name,
+            "message": start_message,
+        }
+        q_payload = self._serialize_question_event_payload(
+            bundle=bundle,
+            ev=ev_row,
+            completed_count=completed_count,
+            total_questions=total_q,
+        )
+        yield {"event": "question_completed", **q_payload}
+        yield {
+            "event": "question_feedback",
+            "question_id": bundle.label,
+            "question_label": bundle.label,
+            "question_number": ev_row.question_number,
+            "status": q_payload["status"],
+            "short_feedback": q_payload["short_feedback"],
+            "missing_points": q_payload["missing_points"],
+            "incorrect_points": q_payload["incorrect_points"],
         }
 
     def evaluate_answer_sheet_stream(
@@ -1255,80 +1399,145 @@ class EvaluationService:
             }
 
             total_q = len(bundles)
-            for idx, b in enumerate(bundles, start=1):
-                is_attempted = bool(b.student_answer.strip())
+            bundle_index_map = {b.label: idx for idx, b in enumerate(bundles, start=1)}
+            completed_count = 0
+
+            # 1. Deterministically finalize unattempted/blank questions first (0 LLM tokens)
+            for b in bundles:
+                if b.student_answer.strip():
+                    continue
+                idx = bundle_index_map[b.label]
+                completed_count += 1
+                yield from self._iter_question_events(
+                    bundle=b,
+                    ev_row=eval_by_label[b.label],
+                    index=idx,
+                    completed_count=completed_count,
+                    total_q=total_q,
+                    attempted=False,
+                    model_name="deterministic_unattempted_check",
+                    start_message=f"Question {b.label} not attempted ({idx}/{total_q})...",
+                )
+
+            # 2. Evaluate all attempted questions in a single step, or in parallel balanced micro-batches
+            batches = self._split_balanced_batches(attempted_bundles, self.batch_size)
+            total_batches = len(batches)
+            if total_batches == 1:
+                batch = batches[0]
                 yield {
-                    "event": "question_started",
-                    "question_id": b.label,
-                    "question_label": b.label,
-                    "question_number": b.q_no,
-                    "sub_question": b.sub_q or None,
-                    "max_marks": float(b.max_marks),
-                    "index": idx,
-                    "total_questions": total_q,
-                    "attempted": is_attempted,
-                    "model": primary_model if is_attempted else "deterministic_unattempted_check",
+                    "event": "status",
+                    "stage": "evaluating",
+                    "model": primary_model,
+                    "message": f"Evaluating all {len(batch)} attempted question(s) in a single pass...",
+                }
+                sys_prompt, usr_prompt = self._build_batch_prompts(batch, general_rubrics)
+                batch_output = None
+                meta = None
+                for llm_ev in self.llm_provider.stream_json_with_metadata(
+                    prompt=usr_prompt,
+                    schema=BatchEvaluationOutput,
+                    system_prompt=sys_prompt,
+                    emit_raw_deltas=False,
+                ):
+                    ev_name = llm_ev.get("event")
+                    if ev_name == "result":
+                        batch_output = llm_ev["result"]
+                        meta = llm_ev["metadata"]
+                    elif ev_name in ("model_started", "status", "fallback"):
+                        yield llm_ev
+
+                if batch_output is None or meta is None:
+                    raise RuntimeError("LLM stream finished without returning structured batch evaluation.")
+
+                self._map_batch_results(
+                    sheet.id, batch, batch_output, meta, general_rubrics, eval_by_label
+                )
+                for b in batch:
+                    idx = bundle_index_map[b.label]
+                    completed_count += 1
+                    yield from self._iter_question_events(
+                        bundle=b,
+                        ev_row=eval_by_label[b.label],
+                        index=idx,
+                        completed_count=completed_count,
+                        total_q=total_q,
+                        attempted=True,
+                        model_name=meta.model_used or primary_model,
+                        start_message=f"Processed Question {b.label} ({idx}/{total_q})...",
+                    )
+            elif total_batches > 1:
+                yield {
+                    "event": "status",
+                    "stage": "evaluating",
+                    "model": primary_model,
                     "message": (
-                        f"Evaluating Question {b.label} ({idx}/{total_q})..."
-                        if is_attempted
-                        else f"Question {b.label} not attempted ({idx}/{total_q})..."
+                        f"Evaluating {len(attempted_bundles)} attempted questions across "
+                        f"{total_batches} parallel batches..."
                     ),
                 }
+                ev_queue: queue.Queue = queue.Queue()
 
-                if is_attempted:
-                    sys_prompt, usr_prompt = self._build_single_prompts(b, general_rubrics)
-                    q_output = None
-                    meta = None
+                def _stream_batch_worker(batch_idx: int, batch_items: List[_QuestionEvalBundle]) -> None:
+                    try:
+                        sys_prompt, usr_prompt = self._build_batch_prompts(batch_items, general_rubrics)
+                        b_out = None
+                        b_meta = None
+                        for llm_ev in self.llm_provider.stream_json_with_metadata(
+                            prompt=usr_prompt,
+                            schema=BatchEvaluationOutput,
+                            system_prompt=sys_prompt,
+                            emit_raw_deltas=False,
+                        ):
+                            ev_name = llm_ev.get("event")
+                            if ev_name == "result":
+                                b_out = llm_ev["result"]
+                                b_meta = llm_ev["metadata"]
+                            elif ev_name in ("model_started", "status", "fallback"):
+                                ev_queue.put(("llm", batch_idx, llm_ev))
+                        if b_out is None or b_meta is None:
+                            raise RuntimeError(
+                                f"Batch {batch_idx}/{total_batches} finished without returning evaluation."
+                            )
+                        ev_queue.put(("batch_done", batch_idx, (batch_items, b_out, b_meta)))
+                    except Exception as worker_err:
+                        ev_queue.put(("error", batch_idx, worker_err))
 
-                    for llm_ev in self.llm_provider.stream_json_with_metadata(
-                        prompt=usr_prompt,
-                        schema=QuestionEvaluationOutput,
-                        system_prompt=sys_prompt,
-                        emit_raw_deltas=False,
-                    ):
-                        ev_name = llm_ev.get("event")
-                        if ev_name == "result":
-                            q_output = llm_ev["result"]
-                            meta = llm_ev["metadata"]
-                        elif ev_name in ("model_started", "status", "fallback"):
-                            yield {
-                                **llm_ev,
-                                "question_id": b.label,
-                                "question_label": b.label,
-                                "question_number": b.q_no,
-                                "index": idx,
-                                "total_questions": total_q,
-                            }
+                max_workers = min(self.max_workers, total_batches)
+                seen_status_keys = set()
+                completed_batches = 0
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    for b_idx, batch_items in enumerate(batches, start=1):
+                        pool.submit(_stream_batch_worker, b_idx, batch_items)
 
-                    if q_output is None or meta is None:
-                        raise RuntimeError(f"LLM stream finished without returning structured grade for Question {b.label}.")
-
-                    eval_by_label[b.label] = self._make_evaluation_record(
-                        sheet_id=sheet.id,
-                        bundle=b,
-                        result=q_output,
-                        meta=meta,
-                        batch_count=1,
-                    )
-
-                ev_row = eval_by_label[b.label]
-                q_payload = self._serialize_question_event_payload(
-                    bundle=b,
-                    ev=ev_row,
-                    completed_count=idx,
-                    total_questions=total_q,
-                )
-                yield {"event": "question_completed", **q_payload}
-                yield {
-                    "event": "question_feedback",
-                    "question_id": b.label,
-                    "question_label": b.label,
-                    "question_number": ev_row.question_number,
-                    "status": q_payload["status"],
-                    "short_feedback": q_payload["short_feedback"],
-                    "missing_points": q_payload["missing_points"],
-                    "incorrect_points": q_payload["incorrect_points"],
-                }
+                    while completed_batches < total_batches:
+                        kind, b_idx, payload = ev_queue.get()
+                        if kind == "error":
+                            raise payload
+                        if kind == "llm":
+                            ev_name = payload.get("event")
+                            dedup_key = (ev_name, payload.get("stage"), payload.get("model"))
+                            if ev_name == "fallback" or dedup_key not in seen_status_keys:
+                                seen_status_keys.add(dedup_key)
+                                yield payload
+                        elif kind == "batch_done":
+                            completed_batches += 1
+                            batch_items, batch_output, meta = payload
+                            self._map_batch_results(
+                                sheet.id, batch_items, batch_output, meta, general_rubrics, eval_by_label
+                            )
+                            for b in batch_items:
+                                idx = bundle_index_map[b.label]
+                                completed_count += 1
+                                yield from self._iter_question_events(
+                                    bundle=b,
+                                    ev_row=eval_by_label[b.label],
+                                    index=idx,
+                                    completed_count=completed_count,
+                                    total_q=total_q,
+                                    attempted=True,
+                                    model_name=meta.model_used or primary_model,
+                                    start_message=f"Processed Question {b.label} ({idx}/{total_q})...",
+                                )
 
             yield {
                 "event": "status",

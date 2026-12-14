@@ -1,24 +1,54 @@
-from datetime import datetime, timezone
+from datetime import datetime
 import secrets
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status
+import jwt
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user, require_teacher
 from app.database import get_db
 from app.models import TeacherAccessCode, User
 from app.schemas import (
+    SupabaseAuthExchangeRequest,
+    SupabaseAuthExchangeResponse,
     TeacherAccessCodeCreateRequest,
     TeacherAccessCodeResponse,
+    TeacherIdVerifyRequest,
     TokenResponse,
     UserLoginRequest,
     UserRegisterRequest,
     UserResponse,
 )
-from app.services.auth_service import create_access_token, hash_password, verify_password
+from app.services.auth_service import (
+    create_access_token,
+    hash_password,
+    verify_password,
+    verify_supabase_access_token,
+)
 from app.utils.logging_config import logger
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
+
+
+def _validate_teacher_code(db: Session, teacher_unique_id: str | None) -> str:
+    """Validate that an authorized, active Teacher Unique ID exists in PostgreSQL."""
+    if not teacher_unique_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A valid Teacher Unique ID is required to create a teacher account.",
+        )
+
+    code_row = (
+        db.query(TeacherAccessCode)
+        .filter(TeacherAccessCode.code == teacher_unique_id)
+        .first()
+    )
+    if code_row is None or code_row.is_used:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid Teacher Unique ID. Contact an existing teacher or administrator to obtain the authorized Teacher ID.",
+        )
+    return code_row.code
 
 
 @router.post("/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
@@ -35,27 +65,11 @@ def register_user(payload: UserRegisterRequest, db: Session = Depends(get_db)):
             detail="An account with this email already exists.",
         )
 
-    assigned_teacher_id = None
-    code_row = None
-
-    if payload.role == "teacher":
-        if not payload.teacher_unique_id:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="A valid Teacher Unique ID is required to create a teacher account.",
-            )
-
-        code_row = (
-            db.query(TeacherAccessCode)
-            .filter(TeacherAccessCode.code == payload.teacher_unique_id)
-            .first()
-        )
-        if code_row is None or code_row.is_used:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Invalid Teacher Unique ID. Contact an existing teacher or administrator to obtain the authorized Teacher ID.",
-            )
-        assigned_teacher_id = code_row.code
+    assigned_teacher_id = (
+        _validate_teacher_code(db, payload.teacher_unique_id)
+        if payload.role == "teacher"
+        else None
+    )
 
     new_user = User(
         email=payload.email,
@@ -63,6 +77,8 @@ def register_user(payload: UserRegisterRequest, db: Session = Depends(get_db)):
         hashed_password=hash_password(payload.password),
         role=payload.role,
         teacher_unique_id=assigned_teacher_id,
+        auth_provider="local",
+        email_verified=False,
     )
     db.add(new_user)
     db.commit()
@@ -84,6 +100,12 @@ def login_user(payload: UserLoginRequest, db: Session = Depends(get_db)):
     Returns a signed JWT access token on success.
     """
     user = db.query(User).filter(User.email == payload.email).first()
+    if user is not None and not user.hashed_password:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="This account uses Google Sign-In or verified email login. Please sign in with Google or reset your password.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     if user is None or not verify_password(payload.password, user.hashed_password):
         # Use identical error message whether email or password fails to prevent user enumeration
         raise HTTPException(
@@ -92,10 +114,127 @@ def login_user(payload: UserLoginRequest, db: Session = Depends(get_db)):
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    token = create_access_token(user_id=user.id, role=user.role, email=user.email)
+    expires_minutes = None if payload.remember_me else 60 * 12
+    token = create_access_token(
+        user_id=user.id,
+        role=user.role,
+        email=user.email,
+        expires_minutes=expires_minutes,
+    )
     logger.info(f"User logged in (user_id={user.id}, role={user.role}).")
 
     return TokenResponse(
+        access_token=token,
+        user=UserResponse.model_validate(user),
+    )
+
+
+@router.post("/verify-teacher-id")
+def verify_teacher_id(payload: TeacherIdVerifyRequest, db: Session = Depends(get_db)):
+    """Pre-validate a Teacher Unique ID before initiating Supabase signup."""
+    _validate_teacher_code(db, payload.teacher_unique_id)
+    return {"valid": True}
+
+
+@router.post("/supabase", response_model=SupabaseAuthExchangeResponse)
+def exchange_supabase_session(
+    payload: SupabaseAuthExchangeRequest,
+    db: Session = Depends(get_db),
+):
+    """
+    Verify a Supabase Auth JWT (email verification or Google OAuth), securely link or
+    create the corresponding PostgreSQL User record, enforce Teacher Unique ID on new
+    teacher accounts, and issue the application's standard session JWT.
+    """
+    try:
+        claims = verify_supabase_access_token(payload.access_token)
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Supabase session expired. Please sign in again.",
+        )
+    except PermissionError as e:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(e),
+        )
+    except (jwt.InvalidTokenError, ValueError) as e:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(e) or "Invalid Supabase authentication token.",
+        )
+
+    supabase_uid = claims["supabase_uid"]
+    email = claims["email"]
+    provider = claims["provider"]
+
+    user = db.query(User).filter(User.supabase_uid == supabase_uid).first()
+    if user is None:
+        user = db.query(User).filter(User.email == email).first()
+
+    if user is not None:
+        if user.supabase_uid and user.supabase_uid != supabase_uid:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This email is already linked to a different login identity.",
+            )
+        changed = False
+        if user.supabase_uid != supabase_uid:
+            user.supabase_uid = supabase_uid
+            changed = True
+        if not user.email_verified:
+            user.email_verified = True
+            changed = True
+        if user.auth_provider == "local" and provider == "google" and not user.hashed_password:
+            user.auth_provider = "google"
+            changed = True
+        if changed:
+            db.commit()
+            db.refresh(user)
+    else:
+        if payload.role is None:
+            return SupabaseAuthExchangeResponse(
+                needs_onboarding=True,
+                email=email,
+                suggested_name=claims["suggested_name"] or email.split("@")[0],
+            )
+
+        assigned_teacher_id = (
+            _validate_teacher_code(db, payload.teacher_unique_id)
+            if payload.role == "teacher"
+            else None
+        )
+        raw_name = payload.name or claims["suggested_name"] or email.split("@")[0]
+        final_name = raw_name.strip()[:255]
+        if len(final_name) < 2:
+            final_name = f"{final_name} User"
+
+        user = User(
+            email=email,
+            name=final_name,
+            hashed_password=None,
+            role=payload.role,
+            teacher_unique_id=assigned_teacher_id,
+            supabase_uid=supabase_uid,
+            auth_provider=provider,
+            email_verified=True,
+        )
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+        logger.info(
+            f"Provisioned Supabase-authenticated {user.role} account (user_id={user.id}, provider={provider})."
+        )
+
+    expires_minutes = None if payload.remember_me else 60 * 12
+    token = create_access_token(
+        user_id=user.id,
+        role=user.role,
+        email=user.email,
+        expires_minutes=expires_minutes,
+    )
+    return SupabaseAuthExchangeResponse(
+        needs_onboarding=False,
         access_token=token,
         user=UserResponse.model_validate(user),
     )

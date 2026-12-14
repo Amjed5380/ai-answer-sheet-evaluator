@@ -177,7 +177,7 @@ export default function SheetResultView({ sheetId, onBack }) {
 
   if (loading) {
     return (
-      <div className="mx-auto max-w-7xl px-4 py-16 text-center text-slate-500">
+      <div className="w-full px-4 py-16 text-center text-slate-500 sm:px-6 lg:px-8">
         <Loader2 className="mx-auto h-6 w-6 animate-spin text-[#800020]" />
         <p className="mt-2 text-sm">Loading digitized answer sheet &amp; evaluations...</p>
       </div>
@@ -186,7 +186,7 @@ export default function SheetResultView({ sheetId, onBack }) {
 
   if (!sheet) {
     return (
-      <div className="mx-auto max-w-7xl px-4 py-10">
+      <div className="w-full px-4 py-10 sm:px-6 lg:px-8">
         <button onClick={onBack} className="mb-4 inline-flex items-center gap-1.5 text-sm text-slate-600">
           <ArrowLeft className="h-4 w-4" /> Back
         </button>
@@ -210,7 +210,7 @@ export default function SheetResultView({ sheetId, onBack }) {
     totalLiveQuestions > 0 ? Math.round((completedLiveCount / totalLiveQuestions) * 100) : 0;
 
   return (
-    <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
+    <div className="w-full px-4 py-6 sm:px-6 lg:px-8">
       <button
         type="button"
         onClick={onBack}

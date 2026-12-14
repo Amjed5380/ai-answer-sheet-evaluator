@@ -20,9 +20,12 @@ class User(Base):
     id = Column(Integer, primary_key=True, index=True)
     email = Column(String(255), unique=True, index=True, nullable=False)
     name = Column(String(255), nullable=False)
-    hashed_password = Column(String(255), nullable=False)
+    hashed_password = Column(String(255), nullable=True)
     role = Column(String(50), nullable=False, default="student")  # "teacher" or "student"
     teacher_unique_id = Column(String(64), index=True, nullable=True)
+    supabase_uid = Column(String(64), unique=True, index=True, nullable=True)
+    auth_provider = Column(String(32), nullable=False, default="local", server_default="local")
+    email_verified = Column(Boolean, nullable=False, default=False, server_default=sa.false())
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     # Relationships

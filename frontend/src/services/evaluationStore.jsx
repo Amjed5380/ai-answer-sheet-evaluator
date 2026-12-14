@@ -3,6 +3,19 @@ import { evaluateSheetStream } from './api';
 
 const EvaluationContext = createContext(null);
 
+function compareQuestionLabels(a, b) {
+  const numA = Number.parseInt(String(a.question_number ?? a.question_label ?? ''), 10);
+  const numB = Number.parseInt(String(b.question_number ?? b.question_label ?? ''), 10);
+  const isNumA = Number.isFinite(numA);
+  const isNumB = Number.isFinite(numB);
+  if (isNumA && isNumB && numA !== numB) return numA - numB;
+  if (isNumA !== isNumB) return isNumA ? -1 : 1;
+  return String(a.question_label || '').localeCompare(String(b.question_label || ''), undefined, {
+    numeric: true,
+    sensitivity: 'base',
+  });
+}
+
 function makeInitialJob() {
   return {
     isEvaluating: false,
@@ -128,10 +141,11 @@ export function EvaluationProvider({ children }) {
                 const existsIdx = cur.questionResults.findIndex(
                   (q) => q.question_label === evt.question_label
                 );
-                const nextResults =
+                const nextResults = (
                   existsIdx >= 0
                     ? cur.questionResults.map((q, i) => (i === existsIdx ? evt : q))
-                    : [...cur.questionResults, evt];
+                    : [...cur.questionResults, evt]
+                ).sort(compareQuestionLabels);
                 const runningAwarded = Number(
                   nextResults.reduce((acc, q) => acc + Number(q.awarded_marks || 0), 0).toFixed(2)
                 );

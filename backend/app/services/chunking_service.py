@@ -435,28 +435,58 @@ def parse_rubric_structure(
             )
         return spec
 
-    # Pattern C: "Any N features – M mark each"
-    any_match = re.search(
-        r"(?i)any\s+(\d+)\s+([a-z0-9/\-\s]{3,40}?)\s*(?:–|-|:)\s*(\d+(?:\.\d+)?)\s*marks?\s+each",
+    # Pattern C: "(Any) N features – M mark each" or "(Any 4 features — ... 0.5 mark each; ... 1 mark each)"
+    any_header = re.search(
+        r"(?i)(any\s+)?(\d+)\s+(?:distinct\s+|valid\s+)?([a-z0-9/\-\s]{3,45}?)\s*(?:—|–|-|:)",
         txt,
     )
-    if any_match:
-        count = int(any_match.group(1))
-        topic = any_match.group(2).strip()
-        per_unit = float(any_match.group(3))
-        spec.categories.append(
-            RubricCategorySpec(
-                criterion_id=f"{q_prefix}_any_{count}",
-                description=f"Any {count} {topic} ({per_unit} marks each; max {count} items)",
-                max_marks=round(count * per_unit, 2),
-                expected_units=count,
-                marks_per_unit=per_unit,
-            )
-        )
-        spec.notes.append(
-            f"Cap total awarded points for this category at {count} items ({round(count * per_unit, 2)} marks max)."
-        )
-        return spec
+    if any_header:
+        has_any = bool(any_header.group(1))
+        preceding = txt[max(0, any_header.start() - 3) : any_header.start()]
+        if "(" in preceding:
+            close_idx = txt.find(")", any_header.end())
+            clause_end = close_idx if close_idx != -1 else min(len(txt), any_header.end() + 200)
+        else:
+            nl_idx = txt.find("\n", any_header.end())
+            clause_end = nl_idx if nl_idx != -1 else len(txt)
+        clause = txt[any_header.end() : clause_end]
+        per_unit_vals = [float(x) for x in _PER_POINT_MARKS_PATTERN.findall(clause)]
+        if per_unit_vals:
+            count = int(any_header.group(2))
+            topic = any_header.group(3).strip()
+            per_unit = max(per_unit_vals)
+            partial_unit = min(per_unit_vals)
+            total_matched = round(count * per_unit, 2)
+            # Without explicit 'any', require count * per_unit to match official question max_marks
+            if count > 0 and per_unit > 0 and (has_any or max_marks <= 0 or abs(total_matched - max_marks) <= 0.01):
+                prefix_word = "Any " if has_any else ""
+                if partial_unit < per_unit:
+                    desc = (
+                        f"{prefix_word}{count} {topic} ({partial_unit} heading/name only; "
+                        f"{per_unit} with definition/explanation; max {count} items)"
+                    )
+                    tier_note = (
+                        f"TIERED WEIGHTS: Award full {per_unit} marks when the item includes even a brief valid definition/purpose "
+                        f"(e.g. 'r | Read', 'def - defines function'); award {partial_unit} marks ONLY when the student gives a bare name/heading/example with no definition. "
+                    )
+                else:
+                    desc = f"{prefix_word}{count} {topic} ({per_unit} marks each; max {count} items)"
+                    tier_note = ""
+
+                crit_slug = f"{q_prefix}_any_{count}" if has_any else f"{q_prefix}_items_{count}"
+                spec.categories.append(
+                    RubricCategorySpec(
+                        criterion_id=crit_slug,
+                        description=desc,
+                        max_marks=total_matched,
+                        expected_units=count,
+                        marks_per_unit=per_unit,
+                    )
+                )
+                spec.notes.append(
+                    f"{tier_note}Cap total awarded points for this category at {count} items ({total_matched} marks max)."
+                )
+                return spec
 
     # Pattern D: Top-level section lines "Diagram – 4 marks", "Explanation – 7 marks" or itemized lines ending in "– N marks?"
     section_lines = re.findall(
