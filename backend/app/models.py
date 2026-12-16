@@ -43,6 +43,9 @@ class Basket(Base):
     subject = Column(String(255), nullable=False)
     class_name = Column(String(255), nullable=True)
     created_by = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    question_paper_structure = Column(JSONType, nullable=True)
+    question_paper_status = Column(String(32), nullable=False, default="pending", server_default="pending")
+    question_paper_error = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     # Relationships
@@ -50,6 +53,7 @@ class Basket(Base):
     reference_documents = relationship("ReferenceDocument", back_populates="basket", cascade="all, delete-orphan")
     answer_sheets = relationship("AnswerSheet", back_populates="basket", cascade="all, delete-orphan")
     similarity_flags = relationship("SimilarityFlag", back_populates="basket", cascade="all, delete-orphan")
+    similarity_runs = relationship("SimilarityRun", back_populates="basket", cascade="all, delete-orphan")
 
 
 class ReferenceDocument(Base):
@@ -57,9 +61,12 @@ class ReferenceDocument(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     basket_id = Column(Integer, ForeignKey("baskets.id", ondelete="CASCADE"), nullable=False, index=True)
-    doc_type = Column(String(50), nullable=False)  # "answer_key", "marking_scheme", "lecture_notes"
+    doc_type = Column(String(50), nullable=False)  # "question_paper", "marking_scheme_answer_key", "additional_notes" (plus legacy aliases)
     file_name = Column(String(255), nullable=False)
     file_path = Column(String(512), nullable=False)
+    processing_status = Column(String(32), nullable=False, default="processed", server_default="processed")
+    structured_data = Column(JSONType, nullable=True)
+    error_message = Column(Text, nullable=True)
     uploaded_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     # Relationships
@@ -171,3 +178,90 @@ class TeacherAccessCode(Base):
     used_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, unique=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     used_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class SimilarityRun(Base):
+    __tablename__ = "similarity_runs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    basket_id = Column(Integer, ForeignKey("baskets.id", ondelete="CASCADE"), nullable=False, index=True)
+    status = Column(String(32), nullable=False, default="completed")
+    eligible_sheet_count = Column(Integer, nullable=False, default=0)
+    ineligible_sheet_count = Column(Integer, nullable=False, default=0)
+    total_pairs = Column(Integer, nullable=False, default=0)
+    flagged_pair_count = Column(Integer, nullable=False, default=0)
+    content_fingerprint = Column(String(64), nullable=False, index=True)
+    config_snapshot = Column(JSONType, nullable=True)
+    ineligible_details = Column(JSONType, nullable=True)
+    error_message = Column(Text, nullable=True)
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+
+    # Relationships
+    basket = relationship("Basket", back_populates="similarity_runs")
+    pair_comparisons = relationship("SimilarityPairComparison", back_populates="run", cascade="all, delete-orphan")
+
+
+class SimilarityPairComparison(Base):
+    __tablename__ = "similarity_pair_comparisons"
+
+    id = Column(Integer, primary_key=True, index=True)
+    run_id = Column(Integer, ForeignKey("similarity_runs.id", ondelete="CASCADE"), nullable=False, index=True)
+    basket_id = Column(Integer, ForeignKey("baskets.id", ondelete="CASCADE"), nullable=False, index=True)
+    sheet_a_id = Column(Integer, ForeignKey("answer_sheets.id", ondelete="CASCADE"), nullable=False, index=True)
+    sheet_b_id = Column(Integer, ForeignKey("answer_sheets.id", ondelete="CASCADE"), nullable=False, index=True)
+    overall_score = Column(Float, nullable=False, default=0.0)
+    risk_level = Column(String(32), nullable=False, default="low")  # "low", "moderate", "high"
+    matching_question_count = Column(Integer, nullable=False, default=0)
+    matching_phrase_count = Column(Integer, nullable=False, default=0)
+    shared_mistake_count = Column(Integer, nullable=False, default=0)
+    review_status = Column(String(32), nullable=False, default="unreviewed")  # "unreviewed", "under_review", "cleared", "flagged_confirmed"
+    reviewer_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    review_notes = Column(Text, nullable=True)
+    reviewed_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    # Relationships
+    run = relationship("SimilarityRun", back_populates="pair_comparisons")
+    sheet_a = relationship("AnswerSheet", foreign_keys=[sheet_a_id])
+    sheet_b = relationship("AnswerSheet", foreign_keys=[sheet_b_id])
+    question_matches = relationship("SimilarityQuestionMatch", back_populates="comparison", cascade="all, delete-orphan")
+    ai_reports = relationship("SimilarityAIReport", back_populates="comparison", cascade="all, delete-orphan")
+
+
+class SimilarityQuestionMatch(Base):
+    __tablename__ = "similarity_question_matches"
+
+    id = Column(Integer, primary_key=True, index=True)
+    comparison_id = Column(Integer, ForeignKey("similarity_pair_comparisons.id", ondelete="CASCADE"), nullable=False, index=True)
+    question_number = Column(String(50), nullable=False, index=True)
+    sub_question = Column(String(50), nullable=True)
+    question_score = Column(Float, nullable=False, default=0.0)
+    ngram_score = Column(Float, nullable=False, default=0.0)
+    jaccard_score = Column(Float, nullable=False, default=0.0)
+    rare_phrase_score = Column(Float, nullable=False, default=0.0)
+    shared_mistake_score = Column(Float, nullable=False, default=0.0)
+    matching_phrases = Column(JSONType, nullable=True)
+    shared_mistakes = Column(JSONType, nullable=True)
+    a_page_numbers = Column(JSONType, nullable=True)
+    b_page_numbers = Column(JSONType, nullable=True)
+
+    # Relationships
+    comparison = relationship("SimilarityPairComparison", back_populates="question_matches")
+
+
+class SimilarityAIReport(Base):
+    __tablename__ = "similarity_ai_reports"
+
+    id = Column(Integer, primary_key=True, index=True)
+    comparison_id = Column(Integer, ForeignKey("similarity_pair_comparisons.id", ondelete="CASCADE"), nullable=False, index=True)
+    classification = Column(String(64), nullable=False)  # "likely_similar_source", "inconclusive", "no_strong_evidence"
+    confidence = Column(Float, nullable=False, default=0.0)
+    report_data = Column(JSONType, nullable=False)
+    model_audit = Column(JSONType, nullable=True)
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    # Relationships
+    comparison = relationship("SimilarityPairComparison", back_populates="ai_reports")

@@ -147,11 +147,16 @@ class ExtractionService:
                 )
         return extra_duration
 
-    def process_pdf(self, pdf_bytes: bytes, filename: str) -> ExtractionResponse:
+    def process_pdf(
+        self,
+        pdf_bytes: bytes,
+        filename: str,
+        question_paper_context: Optional[str] = None,
+    ) -> ExtractionResponse:
         """
         Executes end-to-end extraction pipeline:
         1. Validates PDF format, size, and page count
-        2. Dispatches whole-document single-pass request to Gemini
+        2. Dispatches whole-document single-pass request to Gemini (with Question Paper context when available)
         3. Normalizes and validates table/diagram/text structure
         4. Runs targeted single-page high-DPI image repair only on flagged tables/diagrams
         5. Saves extraction output to extracted_results/
@@ -161,10 +166,17 @@ class ExtractionService:
         pdf_meta = PDFService.validate_pdf_bytes(pdf_bytes, filename=filename)
 
         # Step 2: Send whole PDF to Gemini in single request
-        extraction_result, usage, duration, retries = self.gemini_service.extract_from_pdf_bytes(
-            pdf_bytes=pdf_bytes,
-            filename=filename
-        )
+        if question_paper_context:
+            extraction_result, usage, duration, retries = self.gemini_service.extract_from_pdf_bytes(
+                pdf_bytes=pdf_bytes,
+                filename=filename,
+                question_paper_context=question_paper_context,
+            )
+        else:
+            extraction_result, usage, duration, retries = self.gemini_service.extract_from_pdf_bytes(
+                pdf_bytes=pdf_bytes,
+                filename=filename,
+            )
 
         # Update total_pages_processed if model missed it or reported 0
         if extraction_result.student_metadata.total_pages_processed <= 0:

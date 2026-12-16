@@ -14,11 +14,15 @@ from app.models import (
     TeacherOverride,
     SimilarityFlag,
     ChatMessage,
+    SimilarityRun,
+    SimilarityPairComparison,
+    SimilarityQuestionMatch,
+    SimilarityAIReport,
 )
 
 
 def test_postgresql_models_registered():
-    """Verify all 8 relational tables are registered on SQLAlchemy Base."""
+    """Verify all relational tables (including similarity tables) are registered on SQLAlchemy Base."""
     expected_tables = {
         "users",
         "baskets",
@@ -28,6 +32,10 @@ def test_postgresql_models_registered():
         "teacher_overrides",
         "similarity_flags",
         "chat_messages",
+        "similarity_runs",
+        "similarity_pair_comparisons",
+        "similarity_question_matches",
+        "similarity_ai_reports",
     }
     assert expected_tables.issubset(set(Base.metadata.tables.keys()))
 
@@ -49,9 +57,18 @@ def test_postgresql_jsonb_ddl_compilation():
     assert "step_breakdown JSONB" in eval_ddl
     assert "evidence JSONB" in eval_ddl
 
-    # ChatMessage should use JSONB for sources
+    # ChatMessage & new similarity/QP tables compile cleanly with JSONB
     chat_ddl = str(CreateTable(ChatMessage.__table__).compile(dialect=pg_dialect))
     assert "sources JSONB" in chat_ddl
+
+    basket_ddl = str(CreateTable(Basket.__table__).compile(dialect=pg_dialect))
+    assert "question_paper_structure JSONB" in basket_ddl
+
+    sim_run_ddl = str(CreateTable(SimilarityRun.__table__).compile(dialect=pg_dialect))
+    assert "config_snapshot JSONB" in sim_run_ddl
+
+    ai_rep_ddl = str(CreateTable(SimilarityAIReport.__table__).compile(dialect=pg_dialect))
+    assert "report_data JSONB" in ai_rep_ddl
 
     assert JSONType is postgresql.JSONB
 

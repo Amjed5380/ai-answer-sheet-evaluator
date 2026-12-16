@@ -163,6 +163,36 @@ def _apply_safe_migrations(target_engine) -> None:
                 "ALTER TABLE teacher_overrides ADD COLUMN IF NOT EXISTS teacher_feedback TEXT NULL"
             )
 
+    if "baskets" in existing_tables:
+        basket_cols = {col["name"] for col in inspector.get_columns("baskets")}
+        if "question_paper_structure" not in basket_cols:
+            migrations.append(
+                "ALTER TABLE baskets ADD COLUMN IF NOT EXISTS question_paper_structure JSONB NULL"
+            )
+        if "question_paper_status" not in basket_cols:
+            migrations.append(
+                "ALTER TABLE baskets ADD COLUMN IF NOT EXISTS question_paper_status VARCHAR(32) NOT NULL DEFAULT 'pending'"
+            )
+        if "question_paper_error" not in basket_cols:
+            migrations.append(
+                "ALTER TABLE baskets ADD COLUMN IF NOT EXISTS question_paper_error TEXT NULL"
+            )
+
+    if "reference_documents" in existing_tables:
+        ref_cols = {col["name"] for col in inspector.get_columns("reference_documents")}
+        if "processing_status" not in ref_cols:
+            migrations.append(
+                "ALTER TABLE reference_documents ADD COLUMN IF NOT EXISTS processing_status VARCHAR(32) NOT NULL DEFAULT 'processed'"
+            )
+        if "structured_data" not in ref_cols:
+            migrations.append(
+                "ALTER TABLE reference_documents ADD COLUMN IF NOT EXISTS structured_data JSONB NULL"
+            )
+        if "error_message" not in ref_cols:
+            migrations.append(
+                "ALTER TABLE reference_documents ADD COLUMN IF NOT EXISTS error_message TEXT NULL"
+            )
+
     if migrations:
         with target_engine.begin() as conn:
             for stmt in migrations:

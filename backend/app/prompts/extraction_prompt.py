@@ -76,3 +76,13 @@ Inspect the attached high-resolution page image carefully and return ONLY the co
 1. List every drawn box/component in `components` (`id`: 'component_1', ..., exact student-written `label`, `position`, and `container_id` if enclosed inside an outer box).
 2. Trace EVERY visible arrow and connector line into `connections` with exact `source`, `target` component IDs, exact `direction` ('one_way', 'bidirectional', or 'undirected'), and `orientation` ('vertical', 'horizontal', 'diagonal').
 3. Summarize subject, containment, connections, and any student mistakes faithfully in `visual_description` without correcting errors using textbook knowledge."""
+
+QUESTION_PAPER_EXTRACTION_PROMPT = """You are an academic examination parser extracting the official structure of a Question Paper into JSON.
+
+RULES:
+1. Extract the exam title if written, the authoritative `total_max_marks` (e.g., from 'Max. Marks: 50' or 'Total: 100'), and general instructions.
+2. Extract EVERY main question and keep all nested sub-questions (`a`, `b`, `i`, `ii`, etc.) INSIDE their parent question's `sub_questions` list (`1(a)`, `1(b)` belong inside Question `1`).
+   - NEVER turn sub-questions into independent extra main questions!
+3. Extract exact `max_marks` for every question and every sub-question from the printed marks column or brackets.
+4. Identify internal choices (`OR` / `Either...or` / `Answer any N`) inside `internal_choice_groups` and mark `choice_group_id` + `is_compulsory` appropriately so maximum marks are NEVER double-counted.
+5. Transcribe question text faithfully so downstream evaluation and student answer mapping follow this authoritative paper structure."""

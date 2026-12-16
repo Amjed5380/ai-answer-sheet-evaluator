@@ -3,10 +3,13 @@ import {
   AlertCircle,
   BookOpen,
   CheckCircle2,
+  Columns2,
   Eye,
   FileText,
   FileUp,
+  Layers,
   Loader2,
+  Lock,
   Play,
   Send,
   Sparkles,
@@ -15,6 +18,8 @@ import {
 } from 'lucide-react';
 import {
   assignStudentToSheet,
+  bulkReleaseBasket,
+  bulkUnpublishBasket,
   deleteReference,
   deleteSheet,
   digitizeSheet,
@@ -31,9 +36,25 @@ import {
 import { useEvaluationStore } from '../services/evaluationStore';
 
 const DOC_TYPE_LABELS = {
-  marking_scheme: 'Marking Scheme / Rubric',
-  answer_key: 'Official Answer Key',
-  lecture_notes: 'Lecture Notes / Slides',
+  question_paper: 'Question Paper (Mandatory)',
+  marking_scheme_answer_key: 'Marking Scheme & Official Answer Key (Mandatory)',
+  additional_notes: 'Additional Notes (Optional)',
+  // Legacy compatibility labels
+  marking_scheme: 'Marking Scheme / Rubric (Legacy)',
+  answer_key: 'Official Answer Key (Legacy)',
+  lecture_notes: 'Lecture Notes (Legacy)',
+};
+
+const RELEASE_BADGE_STYLES = {
+  draft: 'bg-slate-100 text-slate-700 border border-slate-200',
+  ready_to_release: 'bg-amber-50 text-amber-800 border border-amber-200',
+  released: 'bg-emerald-50 text-emerald-800 border border-emerald-200',
+};
+
+const RELEASE_BADGE_LABELS = {
+  draft: 'Draft',
+  ready_to_release: 'Ready to Release',
+  released: 'Released',
 };
 
 const STATUS_STYLES = {
@@ -44,7 +65,7 @@ const STATUS_STYLES = {
   reviewed: 'bg-blue-50 text-blue-800 border border-blue-200',
 };
 
-export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
+export default function BasketDetail({ basketId, onBack, onOpenSheet, onOpenSimilarity }) {
   const cachedBasket = getCachedApiData(`/api/baskets/${basketId}`);
   const cachedRefs = getCachedApiData(`/api/baskets/${basketId}/references`);
   const cachedSheets = getCachedApiData(`/api/baskets/${basketId}/sheets`);
@@ -61,7 +82,7 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
   const [banner, setBanner] = useState('');
 
   // Reference upload form
-  const [refType, setRefType] = useState('marking_scheme');
+  const [refType, setRefType] = useState('question_paper');
   const [refFile, setRefFile] = useState(null);
   const [uploadingRef, setUploadingRef] = useState(false);
 
@@ -72,9 +93,10 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
   const [rollNumber, setRollNumber] = useState('');
   const [uploadingSheet, setUploadingSheet] = useState(false);
 
-  // Per-sheet action spinner (digitize) + persistent evaluation job store
+  // Per-sheet action spinner (digitize) + exam bulk release spinner
   const [busySheetId, setBusySheetId] = useState(null);
   const [busyAction, setBusyAction] = useState('');
+  const [releasingExam, setReleasingExam] = useState(false);
   const { jobs, startEvaluation } = useEvaluationStore();
 
   const loadAll = async ({ force = false } = {}) => {
@@ -131,8 +153,13 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
       setReferences((prev) => [created, ...prev]);
       setRefFile(null);
       e.target.reset();
+      const freshBasket = await getBasket(basketId, { force: true }).catch(() => null);
+      if (freshBasket) setBasket(freshBasket);
+      if (refType === 'question_paper' && !freshBasket?.has_marking_scheme_answer_key) {
+        setRefType('marking_scheme_answer_key');
+      }
       setBanner(
-        `Uploaded "${created.file_name}" and indexed ${created.chunks_indexed} chunk(s) into ChromaDB.`
+        `Uploaded "${created.file_name}" and indexed ${created.chunks_indexed} chunk(s).`
       );
     } catch (err) {
       setError(err.message || 'Failed to upload reference material.');
@@ -145,6 +172,8 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
     try {
       await deleteReference(basketId, docId);
       setReferences((prev) => prev.filter((r) => r.id !== docId));
+      const freshBasket = await getBasket(basketId, { force: true }).catch(() => null);
+      if (freshBasket) setBasket(freshBasket);
     } catch (err) {
       setError(err.message || 'Failed to delete reference.');
     }
@@ -203,6 +232,8 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
       const updated = await startEvaluation(sheetId);
       if (updated) {
         setSheets((prev) => prev.map((s) => (s.id === sheetId ? updated : s)));
+        const freshBasket = await getBasket(basketId, { force: true }).catch(() => null);
+        if (freshBasket) setBasket(freshBasket);
         const maxDisplay = updated.official_total_marks || updated.total_max_marks;
         setBanner(
           `Evaluation complete for Sheet #${sheetId}! Score: ${updated.total_awarded_marks} / ${maxDisplay}.`
@@ -253,11 +284,72 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
     try {
       const updated = await assignStudentToSheet(sheetId, { studentEmail });
       setSheets((prev) => prev.map((s) => (s.id === sheetId ? updated : s)));
+      const freshBasket = await getBasket(basketId, { force: true }).catch(() => null);
+      if (freshBasket) setBasket(freshBasket);
       setBanner(`Linked Sheet #${sheetId} to student account (${studentEmail}).`);
     } catch (err) {
       setError(err.message || 'Failed to assign student.');
     }
   };
+
+  const handleBulkRelease = async () => {
+    const readyCount = basket?.ready_to_release_count ?? 0;
+    const incompleteCount = basket?.incomplete_sheet_count ?? 0;
+    const unlinkedCount = basket?.unlinked_sheet_count ?? 0;
+    const confirmMsg =
+      `Release evaluated results to ${readyCount} linked student(s) together?\n` +
+      (incompleteCount > 0 ? `- ${incompleteCount} incomplete/unevaluated sheet(s) will be skipped.\n` : '') +
+      (unlinkedCount > 0 ? `- ${unlinkedCount} evaluated sheet(s) without a linked student account will be skipped.` : '');
+    if (!window.confirm(confirmMsg)) return;
+
+    setReleasingExam(true);
+    setError('');
+    setBanner('');
+    try {
+      const res = await bulkReleaseBasket(basketId);
+      await loadAll({ force: true });
+      setBanner(res.message || `Released ${res.released_count} student result(s).`);
+    } catch (err) {
+      setError(err.message || 'Failed to bulk-release exam results.');
+    } finally {
+      setReleasingExam(false);
+    }
+  };
+
+  const handleBulkUnpublish = async () => {
+    if (!window.confirm('Withdraw student result visibility across all released papers in this exam?')) return;
+    setReleasingExam(true);
+    setError('');
+    setBanner('');
+    try {
+      const res = await bulkUnpublishBasket(basketId);
+      await loadAll({ force: true });
+      setBanner(res.message || 'Exam results withdrawn from student portal.');
+    } catch (err) {
+      setError(err.message || 'Failed to withdraw exam results.');
+    } finally {
+      setReleasingExam(false);
+    }
+  };
+
+  const hasQuestionPaper = Boolean(basket?.has_question_paper);
+  const hasMarkingScheme = Boolean(basket?.has_marking_scheme_answer_key);
+  const hasAdditionalNotes = Boolean(
+    basket?.has_additional_notes ||
+      references.some((r) => r.doc_type === 'additional_notes' || r.doc_type === 'lecture_notes')
+  );
+  const readyForDigitization = hasQuestionPaper && hasMarkingScheme;
+  const readyForEvaluation = hasQuestionPaper && hasMarkingScheme;
+  const evaluatedSheetCount = sheets.filter((s) => s.status === 'evaluated' || s.status === 'reviewed').length;
+  const readyReleaseCount =
+    basket?.ready_to_release_count ??
+    sheets.filter(
+      (s) => (s.status === 'evaluated' || s.status === 'reviewed') && s.student_id && !s.is_published
+    ).length;
+  const releasedSheetCount = basket?.published_sheet_count ?? sheets.filter((s) => s.is_published).length;
+  const releaseStatus =
+    basket?.release_status ??
+    (releasedSheetCount > 0 ? 'released' : readyReleaseCount > 0 ? 'ready_to_release' : 'draft');
 
   if (loading) {
     return (
@@ -334,20 +426,106 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
       {/* TAB 1: ANSWER SHEETS */}
       {activeTab === 'sheets' && (
         <div className="mt-6 space-y-6">
-          {/* Warning if no references yet */}
-          {references.length === 0 && (
-            <div className="flex items-center justify-between rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
-              <span>
-                Tip: Upload a <strong>Marking Scheme</strong> or <strong>Answer Key</strong> under the
-                References tab before evaluating so AI grading follows your rubric.
-              </span>
+          {/* Mandatory Question Paper + Marking Scheme Readiness Lock */}
+          {!readyForEvaluation && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+              <div className="flex items-start gap-2.5">
+                <Lock className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                <div>
+                  <p className="font-semibold">
+                    Mandatory Setup Required Before Digitization &amp; Evaluation
+                  </p>
+                  <p className="mt-0.5 text-xs text-amber-800">
+                    Missing:{' '}
+                    {!hasQuestionPaper && <strong>Question Paper</strong>}
+                    {!hasQuestionPaper && !hasMarkingScheme && ' and '}
+                    {!hasMarkingScheme && <strong>Marking Scheme &amp; Official Answer Key</strong>}.
+                    Upload both under References &amp; Rubrics first so Gemini maps questions strictly to the official paper.
+                  </p>
+                </div>
+              </div>
               <button
                 type="button"
                 onClick={() => setActiveTab('references')}
-                className="ml-4 shrink-0 rounded-lg bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-200"
+                className="shrink-0 rounded-lg bg-amber-200/80 px-3.5 py-1.5 text-xs font-semibold text-amber-950 hover:bg-amber-300"
               >
-                Go to References
+                Upload Mandatory Docs
               </button>
+            </div>
+          )}
+
+          {/* Exam-Level Similarity & Bulk Result Release Bar */}
+          {sheets.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white px-6 py-4 shadow-xs">
+              <div className="flex flex-wrap items-center gap-3">
+                <span
+                  className={`inline-flex items-center rounded-full px-3 py-1 text-xs font-bold ${
+                    RELEASE_BADGE_STYLES[releaseStatus] || RELEASE_BADGE_STYLES.draft
+                  }`}
+                >
+                  Release Status: {RELEASE_BADGE_LABELS[releaseStatus] || releaseStatus}
+                </span>
+                <span className="text-xs text-slate-600">
+                  <strong>{readyReleaseCount}</strong> ready to release &middot;{' '}
+                  <strong>{releasedSheetCount}</strong> released
+                  {(basket?.incomplete_sheet_count || 0) > 0 && (
+                    <> &middot; {basket.incomplete_sheet_count} incomplete</>
+                  )}
+                  {(basket?.unlinked_sheet_count || 0) > 0 && (
+                    <> &middot; {basket.unlinked_sheet_count} unlinked student(s)</>
+                  )}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                {onOpenSimilarity && (
+                  <button
+                    type="button"
+                    disabled={evaluatedSheetCount < 2}
+                    onClick={() => onOpenSimilarity(basketId)}
+                    title={
+                      evaluatedSheetCount < 2
+                        ? 'At least 2 evaluated answer sheets are needed to compare similarity'
+                        : 'Check algorithmic similarity across evaluated papers'
+                    }
+                    className="inline-flex items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <Columns2 className="h-4 w-4" />
+                    Check Answer Similarity
+                    {evaluatedSheetCount < 2 && <span className="text-[10px]">({evaluatedSheetCount}/2)</span>}
+                  </button>
+                )}
+
+                {releasedSheetCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={releasingExam}
+                    onClick={handleBulkUnpublish}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    Withdraw All
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={releasingExam || readyReleaseCount === 0}
+                  onClick={handleBulkRelease}
+                  title={
+                    readyReleaseCount === 0
+                      ? 'No evaluated & student-linked sheets pending release'
+                      : `Release ${readyReleaseCount} evaluated result(s) to students`
+                  }
+                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {releasingExam ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Send className="h-4 w-4" />
+                  )}
+                  Release to Students{readyReleaseCount > 0 ? ` (${readyReleaseCount})` : ''}
+                </button>
+              </div>
             </div>
           )}
 
@@ -538,8 +716,13 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
                             <div className="flex items-center justify-end gap-2">
                               <button
                                 type="button"
-                                disabled={isBusy}
+                                disabled={isBusy || !readyForDigitization}
                                 onClick={() => handleDigitize(sheet.id)}
+                                title={
+                                  !readyForDigitization
+                                    ? 'Upload Question Paper & Marking Scheme first'
+                                    : 'Run Gemini VLM digitization'
+                                }
                                 className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                               >
                                 {isDigitizing ? (
@@ -552,8 +735,13 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
 
                               <button
                                 type="button"
-                                disabled={isBusy}
+                                disabled={isBusy || !readyForEvaluation}
                                 onClick={() => handleEvaluate(sheet.id)}
+                                title={
+                                  !readyForEvaluation
+                                    ? 'Upload Question Paper & Marking Scheme first'
+                                    : 'Evaluate answer sheet against official rubric'
+                                }
                                 className="inline-flex items-center gap-1 rounded-lg bg-[#800020] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#66001a] disabled:opacity-50"
                               >
                                 {isEvaluating ? (
@@ -619,17 +807,82 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
       {/* TAB 2: REFERENCE MATERIALS */}
       {activeTab === 'references' && (
         <div className="mt-6 space-y-6">
+          {/* 3-Slot Mandatory vs Optional Checklist */}
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+            <div
+              className={`rounded-2xl border p-4 ${
+                hasQuestionPaper ? 'border-emerald-200 bg-emerald-50/60' : 'border-amber-200 bg-amber-50/70'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold uppercase tracking-wide text-slate-700">
+                  1. Question Paper
+                </span>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                    hasQuestionPaper ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-200 text-amber-900'
+                  }`}
+                >
+                  {hasQuestionPaper ? 'Uploaded (Mandatory)' : 'Required'}
+                </span>
+              </div>
+              <p className="mt-1.5 text-xs text-slate-600">
+                Parsed first to extract official questions, sub-questions, choices &amp; max marks.
+              </p>
+            </div>
+
+            <div
+              className={`rounded-2xl border p-4 ${
+                hasMarkingScheme ? 'border-emerald-200 bg-emerald-50/60' : 'border-amber-200 bg-amber-50/70'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold uppercase tracking-wide text-slate-700">
+                  2. Marking Scheme &amp; Key
+                </span>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                    hasMarkingScheme ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-200 text-amber-900'
+                  }`}
+                >
+                  {hasMarkingScheme ? 'Uploaded (Mandatory)' : 'Required'}
+                </span>
+              </div>
+              <p className="mt-1.5 text-xs text-slate-600">
+                Combined marking scheme and official answer key aligned to the Question Paper.
+              </p>
+            </div>
+
+            <div
+              className={`rounded-2xl border p-4 ${
+                hasAdditionalNotes ? 'border-emerald-200 bg-emerald-50/60' : 'border-slate-200 bg-white'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold uppercase tracking-wide text-slate-700">
+                  3. Additional Notes
+                </span>
+                <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-bold text-slate-600">
+                  {hasAdditionalNotes ? 'Uploaded (Optional)' : 'Optional'}
+                </span>
+              </div>
+              <p className="mt-1.5 text-xs text-slate-600">
+                Supporting lecture notes or syllabus reference indexed for semantic RAG fallback.
+              </p>
+            </div>
+          </div>
+
           <form
             onSubmit={handleUploadReference}
             className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs"
           >
             <h3 className="flex items-center gap-2 text-base font-semibold text-slate-900">
               <BookOpen className="h-5 w-5 text-[#800020]" />
-              Upload Reference Material (.pdf, .txt, .md)
+              Upload Exam Reference Document (.pdf, .txt, .md)
             </h3>
             <p className="mt-1 text-xs text-slate-500">
-              Marking schemes &amp; answer keys are chunked question-by-question for exact rubric lookup;
-              lecture notes are indexed for semantic RAG retrieval.
+              Upload the <strong>Question Paper</strong> first, then the combined{' '}
+              <strong>Marking Scheme &amp; Official Answer Key</strong>. Additional Notes remain optional.
             </p>
 
             <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
@@ -642,9 +895,11 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
                   onChange={(e) => setRefType(e.target.value)}
                   className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm focus:border-[#800020] focus:outline-none"
                 >
-                  <option value="marking_scheme">Marking Scheme / Rubric</option>
-                  <option value="answer_key">Official Answer Key</option>
-                  <option value="lecture_notes">Lecture Notes / Textbook</option>
+                  <option value="question_paper">Question Paper (Mandatory)</option>
+                  <option value="marking_scheme_answer_key">
+                    Marking Scheme &amp; Official Answer Key (Mandatory)
+                  </option>
+                  <option value="additional_notes">Additional Notes (Optional)</option>
                 </select>
               </div>
 
@@ -676,6 +931,58 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
               </div>
             </div>
           </form>
+
+          {/* Question Paper Hierarchy Preview */}
+          {basket?.question_paper_structure?.questions?.length > 0 && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                  <Layers className="h-4 w-4 text-[#800020]" />
+                  Authoritative Question Paper Hierarchy ({basket.question_paper_structure.questions.length}{' '}
+                  Question(s))
+                </h3>
+                <span className="rounded-full bg-[#fbf0f2] px-3 py-0.5 text-xs font-bold text-[#800020]">
+                  Official Max Marks: {basket.question_paper_structure.total_max_marks}
+                </span>
+              </div>
+
+              {basket.question_paper_structure.internal_choice_groups?.length > 0 && (
+                <div className="mt-3 rounded-xl bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
+                  <strong>Internal Choice Rules: </strong>
+                  {basket.question_paper_structure.internal_choice_groups
+                    .map((g) => `${g.description} (${g.question_labels?.join(' / ')} = ${g.max_group_marks}m)`)
+                    .join(' | ')}
+                </div>
+              )}
+
+              <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {basket.question_paper_structure.questions.map((q) => (
+                  <div key={q.question_number} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-slate-900">
+                        {q.label || `Q${q.question_number}`}
+                      </span>
+                      <span className="rounded bg-white px-2 py-0.5 text-[11px] font-semibold text-[#800020]">
+                        {q.max_marks} marks
+                      </span>
+                    </div>
+                    {q.sub_questions?.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {q.sub_questions.map((sub) => (
+                          <span
+                            key={sub.label}
+                            className="rounded-md bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 border border-slate-200"
+                          >
+                            {sub.label}: {sub.max_marks}m
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Uploaded References List */}
           <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs">

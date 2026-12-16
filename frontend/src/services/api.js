@@ -535,3 +535,84 @@ export async function resetTutorChatHistory(sheetId) {
   invalidateCachePrefix([`/api/student/exams/${sheetId}/chat`]);
   return data;
 }
+
+// -----------------------------------------------------------------------------
+// Exam-Level Bulk Release & Answer Sheet Similarity / Comparison API
+// -----------------------------------------------------------------------------
+
+export async function bulkReleaseBasket(basketId) {
+  const data = await apiRequest(`/api/baskets/${basketId}/release`, { method: 'POST' });
+  invalidateCachePrefix([`/api/baskets/${basketId}`, '/api/baskets', '/api/sheets']);
+  return data;
+}
+
+export async function bulkUnpublishBasket(basketId) {
+  const data = await apiRequest(`/api/baskets/${basketId}/unpublish`, { method: 'POST' });
+  invalidateCachePrefix([`/api/baskets/${basketId}`, '/api/baskets', '/api/sheets']);
+  return data;
+}
+
+export async function runBasketSimilarity(basketId, { forceRecompute = false } = {}) {
+  const data = await apiRequest(`/api/baskets/${basketId}/similarity/run`, {
+    method: 'POST',
+    body: JSON.stringify({ force_recompute: forceRecompute }),
+  });
+  invalidateCachePrefix([`/api/baskets/${basketId}/similarity`]);
+  return data;
+}
+
+export async function getBasketSimilarity(basketId, { force = false } = {}) {
+  return cachedGet(`/api/baskets/${basketId}/similarity`, { ttlMs: 15_000, force });
+}
+
+export async function getSimilarityComparison(comparisonId, { force = false } = {}) {
+  return cachedGet(`/api/similarity/comparisons/${comparisonId}`, { ttlMs: 15_000, force });
+}
+
+export async function getSimilarityPapers(comparisonId, { force = false } = {}) {
+  return cachedGet(`/api/similarity/comparisons/${comparisonId}/papers`, { ttlMs: 20_000, force });
+}
+
+export async function fetchSheetPageImageUrl(sheetId, pageNumber, dpi = 180) {
+  const cacheKey = `sheet_page_${sheetId}_p${pageNumber}_d${dpi}`;
+  const cachedBlob = getCachedPdfBlob(cacheKey);
+  if (cachedBlob) {
+    return URL.createObjectURL(cachedBlob);
+  }
+  const path = `/api/sheets/${sheetId}/pages/${pageNumber}?dpi=${dpi}`;
+  const res = await apiRequest(path, { rawResponse: true });
+  const blob = await res.blob();
+  setCachedPdfBlob(cacheKey, blob);
+  return URL.createObjectURL(blob);
+}
+
+export async function updateSimilarityReview(comparisonId, { reviewStatus, reviewNotes = '' }) {
+  const data = await apiRequest(`/api/similarity/comparisons/${comparisonId}/review`, {
+    method: 'PATCH',
+    body: JSON.stringify({
+      review_status: reviewStatus,
+      review_notes: reviewNotes || null,
+    }),
+  });
+  invalidateCachePrefix([`/api/similarity/comparisons/${comparisonId}`, '/api/baskets']);
+  return data;
+}
+
+export async function runAISimilarityInvestigation(
+  comparisonId,
+  { includeVisualVerification = false, forceReanalyze = false } = {}
+) {
+  const data = await apiRequest(`/api/similarity/comparisons/${comparisonId}/investigate`, {
+    method: 'POST',
+    body: JSON.stringify({
+      include_visual_verification: includeVisualVerification,
+      force_reanalyze: forceReanalyze,
+    }),
+  });
+  invalidateCachePrefix([`/api/similarity/comparisons/${comparisonId}`, '/api/baskets']);
+  return data;
+}
+
+export async function getAISimilarityInvestigation(comparisonId) {
+  return apiRequest(`/api/similarity/comparisons/${comparisonId}/investigation`);
+}

@@ -4,6 +4,8 @@ import AuthPage from './pages/AuthPage';
 import BasketDetail from './pages/BasketDetail';
 import Home from './pages/Home';
 import SheetResultView from './pages/SheetResultView';
+import SideBySideComparisonView from './pages/SideBySideComparisonView';
+import SimilarityDashboard from './pages/SimilarityDashboard';
 import StudentDashboard from './pages/StudentDashboard';
 import StudentResultPage from './pages/StudentResultPage';
 import TeacherDashboard from './pages/TeacherDashboard';
@@ -29,11 +31,43 @@ function hasAuthCallbackHash() {
 
 function parseRouteFromHash(hash) {
   if (!hash || !hash.startsWith('#/')) {
-    return { mode: 'portal', selectedBasketId: null, selectedSheetId: null };
+    return {
+      mode: 'portal',
+      selectedBasketId: null,
+      selectedSheetId: null,
+      similarityView: false,
+      comparisonId: null,
+    };
   }
   const path = hash.slice(1); // '/exam/5/sheet/9'
   if (path === '/extractor') {
-    return { mode: 'phase1', selectedBasketId: null, selectedSheetId: null };
+    return {
+      mode: 'phase1',
+      selectedBasketId: null,
+      selectedSheetId: null,
+      similarityView: false,
+      comparisonId: null,
+    };
+  }
+  const similarityPairMatch = path.match(/^\/exam\/(\d+)\/similarity\/(\d+)$/);
+  if (similarityPairMatch) {
+    return {
+      mode: 'portal',
+      selectedBasketId: Number(similarityPairMatch[1]),
+      selectedSheetId: null,
+      similarityView: true,
+      comparisonId: Number(similarityPairMatch[2]),
+    };
+  }
+  const similarityDashMatch = path.match(/^\/exam\/(\d+)\/similarity$/);
+  if (similarityDashMatch) {
+    return {
+      mode: 'portal',
+      selectedBasketId: Number(similarityDashMatch[1]),
+      selectedSheetId: null,
+      similarityView: true,
+      comparisonId: null,
+    };
   }
   const teacherSheetMatch = path.match(/^\/exam\/(\d+)\/sheet\/(\d+)$/);
   if (teacherSheetMatch) {
@@ -41,6 +75,8 @@ function parseRouteFromHash(hash) {
       mode: 'portal',
       selectedBasketId: Number(teacherSheetMatch[1]),
       selectedSheetId: Number(teacherSheetMatch[2]),
+      similarityView: false,
+      comparisonId: null,
     };
   }
   const basketMatch = path.match(/^\/exam\/(\d+)$/);
@@ -49,6 +85,8 @@ function parseRouteFromHash(hash) {
       mode: 'portal',
       selectedBasketId: Number(basketMatch[1]),
       selectedSheetId: null,
+      similarityView: false,
+      comparisonId: null,
     };
   }
   const studentSheetMatch = path.match(/^\/student\/exam\/(\d+)$/);
@@ -57,6 +95,8 @@ function parseRouteFromHash(hash) {
       mode: 'portal',
       selectedBasketId: null,
       selectedSheetId: Number(studentSheetMatch[1]),
+      similarityView: false,
+      comparisonId: null,
     };
   }
   const sheetOnlyMatch = path.match(/^\/sheet\/(\d+)$/);
@@ -65,15 +105,29 @@ function parseRouteFromHash(hash) {
       mode: 'portal',
       selectedBasketId: null,
       selectedSheetId: Number(sheetOnlyMatch[1]),
+      similarityView: false,
+      comparisonId: null,
     };
   }
-  return { mode: 'portal', selectedBasketId: null, selectedSheetId: null };
+  return {
+    mode: 'portal',
+    selectedBasketId: null,
+    selectedSheetId: null,
+    similarityView: false,
+    comparisonId: null,
+  };
 }
 
 function buildHashForRoute(route, role) {
   if (route.mode === 'phase1') return '#/extractor';
   if (role === 'student' && route.selectedSheetId) {
     return `#/student/exam/${route.selectedSheetId}`;
+  }
+  if (route.selectedBasketId && route.similarityView && route.comparisonId) {
+    return `#/exam/${route.selectedBasketId}/similarity/${route.comparisonId}`;
+  }
+  if (route.selectedBasketId && route.similarityView) {
+    return `#/exam/${route.selectedBasketId}/similarity`;
   }
   if (route.selectedBasketId && route.selectedSheetId) {
     return `#/exam/${route.selectedBasketId}/sheet/${route.selectedSheetId}`;
@@ -93,11 +147,15 @@ export default function App() {
   const [mode, setMode] = useState(initialRoute.mode);
   const [selectedBasketId, setSelectedBasketId] = useState(initialRoute.selectedBasketId);
   const [selectedSheetId, setSelectedSheetId] = useState(initialRoute.selectedSheetId);
+  const [similarityView, setSimilarityView] = useState(initialRoute.similarityView);
+  const [comparisonId, setComparisonId] = useState(initialRoute.comparisonId);
 
   const applyRouteState = useCallback((route) => {
     setMode(route.mode || 'portal');
     setSelectedBasketId(route.selectedBasketId ?? null);
     setSelectedSheetId(route.selectedSheetId ?? null);
+    setSimilarityView(Boolean(route.similarityView));
+    setComparisonId(route.comparisonId ?? null);
   }, []);
 
   const navigateTo = useCallback(
@@ -106,6 +164,8 @@ export default function App() {
         mode: nextRoute.mode || 'portal',
         selectedBasketId: nextRoute.selectedBasketId ?? null,
         selectedSheetId: nextRoute.selectedSheetId ?? null,
+        similarityView: Boolean(nextRoute.similarityView),
+        comparisonId: nextRoute.comparisonId ?? null,
       };
       applyRouteState(normalized);
 
@@ -269,6 +329,35 @@ export default function App() {
               navigateTo({ mode: 'portal', selectedBasketId, selectedSheetId: null })
             }
           />
+        ) : selectedBasketId && similarityView && comparisonId ? (
+          <SideBySideComparisonView
+            comparisonId={comparisonId}
+            onBack={() =>
+              navigateTo({
+                mode: 'portal',
+                selectedBasketId,
+                selectedSheetId: null,
+                similarityView: true,
+                comparisonId: null,
+              })
+            }
+          />
+        ) : selectedBasketId && similarityView ? (
+          <SimilarityDashboard
+            basketId={selectedBasketId}
+            onBack={() =>
+              navigateTo({ mode: 'portal', selectedBasketId, selectedSheetId: null })
+            }
+            onOpenComparison={(cid) =>
+              navigateTo({
+                mode: 'portal',
+                selectedBasketId,
+                selectedSheetId: null,
+                similarityView: true,
+                comparisonId: cid,
+              })
+            }
+          />
         ) : selectedBasketId ? (
           <BasketDetail
             basketId={selectedBasketId}
@@ -277,6 +366,15 @@ export default function App() {
             }
             onOpenSheet={(sid) =>
               navigateTo({ mode: 'portal', selectedBasketId, selectedSheetId: sid })
+            }
+            onOpenSimilarity={(bid) =>
+              navigateTo({
+                mode: 'portal',
+                selectedBasketId: bid,
+                selectedSheetId: null,
+                similarityView: true,
+                comparisonId: null,
+              })
             }
           />
         ) : (

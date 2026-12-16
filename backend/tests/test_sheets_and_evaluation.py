@@ -332,8 +332,21 @@ def sheet_api_env(tmp_path):
     storage = LocalStorageProvider(base_dir=tmp_path / "storage")
     vstore = VectorStore(chroma_dir=tmp_path / "chroma", embedding_provider=FakeEmbeddingProvider())
 
-    # Index sample Marking Scheme (includes Q1(a), Q3, and Q4 which student will skip!) + Lecture Notes
+    # Index Question Paper first + Marking Scheme (Q1(a), Q3, Q4) + Lecture Notes
     ref_service = ReferenceService(storage=storage, vector_store=vstore)
+    ref_service.ingest_reference(
+        db=fake_db,
+        basket_id=10,
+        doc_type="question_paper",
+        filename="question_paper.txt",
+        content=(
+            b"CN Midterm Exam\nMax. Marks: 25\n\n"
+            b"Q1(a) [5 marks] Explain the 7 layers of the OSI model with a neat diagram.\n\n"
+            b"Q2 [10 marks] Describe IP addressing and subnetting.\n\n"
+            b"Q3 [4 marks] Define TCP three-way handshake.\n\n"
+            b"Q4 [6 marks] Explain UDP header fields."
+        ),
+    )
     ref_service.ingest_reference(
         db=fake_db,
         basket_id=10,

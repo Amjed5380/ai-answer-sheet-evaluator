@@ -8,13 +8,16 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import AnswerSheet, Evaluation, ReferenceDocument, User
+from app.models import AnswerSheet, Basket, Evaluation, ReferenceDocument, User
 from app.schemas import BatchEvaluationOutput, QuestionEvaluationOutput
 from app.services.chunking_service import (
     RubricQuestionSpec,
     chunk_reference_document,
     extract_exam_total_marks,
     extract_text_from_bytes,
+    is_notes_doc,
+    is_question_paper_doc,
+    is_scheme_or_key_doc,
     parse_question_label,
     parse_rubric_structure,
     validate_exam_rubric_totals,
@@ -22,6 +25,11 @@ from app.services.chunking_service import (
 from app.services.extraction_service import ExtractionService
 from app.services.llm_provider import LLMExecutionMetadata, LLMProvider
 from app.services.pdf_service import PDFService
+from app.services.question_paper_service import (
+    build_authoritative_question_map,
+    canonicalize_question_key,
+    format_question_paper_context,
+)
 from app.services.storage_service import StorageProvider, get_storage_provider
 from app.services.vector_store import VectorStore
 from app.utils.logging_config import logger
@@ -217,6 +225,10 @@ class _QuestionEvalBundle:
     rubric_spec: Optional[RubricQuestionSpec] = None
     official_exam_total: Optional[float] = None
     rubric_discrepancy: Optional[str] = None
+    choice_group_id: Optional[str] = None
+    choice_group_choose_count: int = 1
+    choice_group_max_marks: Optional[float] = None
+    unmapped_answers: Optional[List[Dict[str, Any]]] = None
 
 
 class EvaluationService:
@@ -350,8 +362,38 @@ class EvaluationService:
         pdf_bytes = self.storage.read_file(sheet.pdf_path)
         filename = sheet.pdf_path.rsplit("/", 1)[-1]
 
-        extraction_resp = self.extraction_service.process_pdf(pdf_bytes=pdf_bytes, filename=filename)
+        qp_structure = None
+        if db is not None:
+            basket = db.query(Basket).filter(Basket.id == sheet.basket_id).first()
+            qp_structure = getattr(basket, "question_paper_structure", None) if basket else None
+
+        qp_context = format_question_paper_context(qp_structure) if qp_structure else None
+        if qp_context:
+            extraction_resp = self.extraction_service.process_pdf(
+                pdf_bytes=pdf_bytes,
+                filename=filename,
+                question_paper_context=qp_context,
+            )
+        else:
+            extraction_resp = self.extraction_service.process_pdf(
+                pdf_bytes=pdf_bytes,
+                filename=filename,
+            )
         extraction_dict = extraction_resp.extraction.model_dump()
+
+        if qp_structure:
+            auth_map, _, _ = build_authoritative_question_map(qp_structure)
+            if auth_map:
+                parent_nos = {k[0] for k in auth_map.keys()}
+                for ans in extraction_dict.get("answers") or []:
+                    q_no, sub_q = canonicalize_question_key(str(ans.get("question_number") or ""))
+                    mapped = (
+                        (q_no, sub_q) in auth_map
+                        or (sub_q == "" and q_no in parent_nos)
+                        or (sub_q != "" and (q_no, "") in auth_map)
+                    )
+                    if not mapped:
+                        ans["unmapped_to_question_paper"] = True
 
         sheet.extracted_data = extraction_dict
         meta = extraction_resp.extraction.student_metadata
@@ -397,7 +439,7 @@ class EvaluationService:
 
         healed_any = False
         for ref in refs:
-            if ref.doc_type not in ("marking_scheme", "answer_key"):
+            if not is_scheme_or_key_doc(ref.doc_type):
                 continue
             chroma_doc_id = f"ref_{ref.id}"
             doc_chunks = [
@@ -474,10 +516,31 @@ class EvaluationService:
         )
         all_ref_chunks = self._heal_stale_reference_chunks(db, basket_id, all_ref_chunks)
 
+        qp_structure: Optional[Dict[str, Any]] = None
+        if db is not None:
+            try:
+                basket_obj = db.query(Basket).filter(Basket.id == basket_id).first()
+                qp_structure = getattr(basket_obj, "question_paper_structure", None) if basket_obj else None
+            except Exception:
+                qp_structure = None
+
+        auth_map, qp_total, qp_choice_groups = build_authoritative_question_map(qp_structure)
+        choice_lookup: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        choice_parent_lookup: Dict[str, Dict[str, Any]] = {}
+        for grp in qp_choice_groups:
+            grp_qnos = grp.get("question_labels") or grp.get("question_numbers") or []
+            for raw_ql in grp_qnos:
+                cq, cs = canonicalize_question_key(str(raw_ql))
+                choice_lookup[(cq, cs)] = grp
+                if cq and not cs:
+                    choice_parent_lookup[cq] = grp
+                elif cq and cq not in choice_parent_lookup:
+                    choice_parent_lookup[cq] = grp
+
         general_rubrics: List[str] = []
         notes_pool: List[str] = []
         ref_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
-        official_exam_total: Optional[float] = None
+        official_exam_total: Optional[float] = float(qp_total) if (qp_total and qp_total > 0) else None
 
         for item in all_ref_chunks:
             meta = item.get("metadata") or {}
@@ -486,15 +549,21 @@ class EvaluationService:
             if not text:
                 continue
 
-            if doc_type == "lecture_notes":
+            if is_notes_doc(doc_type):
                 notes_pool.append(text)
                 continue
 
-            if doc_type not in ("marking_scheme", "answer_key"):
+            if is_question_paper_doc(doc_type):
+                decl_total = float(meta.get("exam_total_marks") or 0.0)
+                if decl_total > 0 and (official_exam_total is None or decl_total > official_exam_total):
+                    official_exam_total = decl_total
+                continue
+
+            if not is_scheme_or_key_doc(doc_type):
                 continue
 
             decl_total = float(meta.get("exam_total_marks") or 0.0)
-            if decl_total > 0 and (official_exam_total is None or decl_total > official_exam_total):
+            if decl_total > 0 and official_exam_total is None:
                 official_exam_total = decl_total
 
             q_no = str(meta.get("question_no") or "general")
@@ -510,7 +579,7 @@ class EvaluationService:
             entry = ref_map.setdefault(
                 key, {"schemes": [], "keys": [], "max_marks": 0.0}
             )
-            if doc_type == "marking_scheme":
+            if doc_type in ("marking_scheme", "marking_scheme_answer_key"):
                 entry["schemes"].append(text)
             else:
                 entry["keys"].append(text)
@@ -519,12 +588,45 @@ class EvaluationService:
             if m > entry["max_marks"]:
                 entry["max_marks"] = m
 
-        # Validate official question totals vs declared exam total
-        question_max_map = {
-            _format_label(k[0], k[1]): float(v["max_marks"])
-            for k, v in ref_map.items()
-            if float(v["max_marks"]) > 0.0
-        }
+        # If Question Paper structure is present, it is authoritative for question keys & max_marks
+        if auth_map:
+            for a_key, a_val in auth_map.items():
+                entry = ref_map.setdefault(a_key, {"schemes": [], "keys": [], "max_marks": 0.0})
+                entry["max_marks"] = float(a_val["max_marks"])
+                q_prompt = (a_val.get("question_text") or "").strip()
+                if q_prompt:
+                    prompt_line = f"Official Question ({_format_label(a_key[0], a_key[1])}, {a_val['max_marks']} marks): {q_prompt}"
+                    if prompt_line not in entry["schemes"] and not any(q_prompt in s for s in entry["schemes"]):
+                        entry["schemes"].insert(0, prompt_line)
+                notes_line = (a_val.get("marking_notes") or "").strip()
+                if notes_line and notes_line not in general_rubrics:
+                    general_rubrics.append(f"{_format_label(a_key[0], a_key[1])} Rule: {notes_line}")
+
+            # Clamp any scheme-parsed question outside auth_map only if its parent isn't in auth_map
+            auth_parent_nos = {k[0] for k in auth_map.keys()}
+            for r_key in list(ref_map.keys()):
+                if r_key in auth_map:
+                    continue
+                if (r_key[0], "") in auth_map or (r_key[1] == "" and r_key[0] in auth_parent_nos):
+                    continue
+                # Non-QP reference entry ignored for authoritative grading
+                del ref_map[r_key]
+
+        # Validate official question totals vs declared exam total (accounting for internal choice groups)
+        question_max_map: Dict[str, float] = {}
+        seen_choice_groups: set[str] = set()
+        for k, v in ref_map.items():
+            grp = choice_lookup.get(k) or (choice_parent_lookup.get(k[0]) if not k[1] else None)
+            if grp:
+                gid = str(grp.get("group_id") or "")
+                if gid and gid in seen_choice_groups:
+                    continue
+                if gid:
+                    seen_choice_groups.add(gid)
+                question_max_map[gid or _format_label(k[0], k[1])] = float(grp.get("max_group_marks") or grp.get("max_marks") or v["max_marks"])
+            elif float(v["max_marks"]) > 0.0:
+                question_max_map[_format_label(k[0], k[1])] = float(v["max_marks"])
+
         rubric_discrepancy = validate_exam_rubric_totals(question_max_map, official_exam_total)
         if rubric_discrepancy:
             logger.warning(f"Basket {basket_id}: {rubric_discrepancy}")
@@ -578,14 +680,48 @@ class EvaluationService:
 
         student_map: Dict[Tuple[str, str], str] = {}
         ordered_keys: List[Tuple[str, str]] = []
+        unmapped_answers: List[Dict[str, Any]] = []
 
         for q_no, sub_q, formatted in repaired_answers:
-            key = (q_no, sub_q)
-            if key not in student_map:
-                student_map[key] = formatted
-                ordered_keys.append(key)
-            elif formatted:
-                student_map[key] = f"{student_map[key]}\n\n{formatted}".strip()
+            target_key = (q_no, sub_q)
+            text_to_store = formatted
+            if auth_map:
+                auth_parent_nos = {k[0] for k in auth_map.keys()}
+                if target_key in auth_map:
+                    pass
+                elif sub_q != "" and (q_no, "") in auth_map:
+                    # Parent question is atomic in official QP; merge subpart text under parent so max_marks isn't multiplied
+                    target_key = (q_no, "")
+                    if text_to_store:
+                        text_to_store = f"[Subpart {sub_q}] {text_to_store}"
+                elif sub_q == "" and q_no in auth_parent_nos:
+                    pass
+                else:
+                    # Student answer does not match any official question in the Question Paper
+                    if formatted.strip():
+                        unmapped_answers.append(
+                            {
+                                "question_label": _format_label(q_no, sub_q),
+                                "excerpt": formatted[:240],
+                                "reason": "Question number not present in the official Question Paper.",
+                            }
+                        )
+                        logger.warning(
+                            f"Basket {basket_id}: Flagging unmapped student answer '{_format_label(q_no, sub_q)}' "
+                            "for teacher review (excluded from extra marks generation)."
+                        )
+                    continue
+
+            if target_key not in student_map:
+                student_map[target_key] = text_to_store
+                ordered_keys.append(target_key)
+            elif text_to_store:
+                student_map[target_key] = f"{student_map[target_key]}\n\n{text_to_store}".strip()
+
+        if unmapped_answers:
+            unmapped_labels = ", ".join(u["question_label"] for u in unmapped_answers)
+            unmapped_note = f"Unmapped student answer(s) flagged for review: {unmapped_labels}."
+            rubric_discrepancy = f"{rubric_discrepancy} | {unmapped_note}" if rubric_discrepancy else unmapped_note
 
         # Add any exam questions from Marking Scheme / Answer Key that the student skipped!
         student_parent_nos = {k[0] for k in student_map.keys()}
@@ -638,6 +774,7 @@ class EvaluationService:
                 max_marks=target_max,
             )
 
+            grp_info = choice_lookup.get((q_no, sub_q)) or (choice_parent_lookup.get(q_no) if not sub_q else None)
             bundles.append(
                 _QuestionEvalBundle(
                     q_no=q_no,
@@ -651,10 +788,14 @@ class EvaluationService:
                     rubric_spec=rubric_spec,
                     official_exam_total=official_exam_total,
                     rubric_discrepancy=rubric_discrepancy,
+                    choice_group_id=grp_info.get("group_id") if grp_info else None,
+                    choice_group_choose_count=int(grp_info.get("required_count") or grp_info.get("choose_count") or 1) if grp_info else 1,
+                    choice_group_max_marks=float(grp_info.get("max_group_marks") or grp_info.get("max_marks")) if (grp_info and (grp_info.get("max_group_marks") is not None or grp_info.get("max_marks") is not None)) else None,
+                    unmapped_answers=unmapped_answers if unmapped_answers else None,
                 )
             )
 
-        # Prefetch lecture-notes RAG similarity in a single batched embedding + query call when notes_pool > 2
+        # Prefetch additional-notes / lecture-notes RAG similarity cleanly without filtering out additional_notes
         if notes_pool and len(notes_pool) > 2:
             need_notes = [b for b in bundles if b.student_answer.strip()]
             if need_notes:
@@ -664,21 +805,26 @@ class EvaluationService:
                         batch_sims = self.vector_store.query_similar_batch(
                             VectorStore.COLLECTION_REFERENCE_CHUNKS,
                             query_texts=query_texts,
-                            n_results=2,
-                            where={"basket_id": basket_id, "doc_type": "lecture_notes"},
+                            n_results=6,
+                            where={"basket_id": basket_id},
                         )
                     else:
                         batch_sims = [
                             self.vector_store.query_similar(
                                 VectorStore.COLLECTION_REFERENCE_CHUNKS,
                                 query_text=qt,
-                                n_results=2,
-                                where={"basket_id": basket_id, "doc_type": "lecture_notes"},
+                                n_results=6,
+                                where={"basket_id": basket_id},
                             )
                             for qt in query_texts
                         ]
                     for b_item, sim in zip(need_notes, batch_sims):
-                        b_item.lecture_notes = list(dict.fromkeys(r["text"] for r in sim))
+                        filtered_notes = [
+                            r["text"]
+                            for r in sim
+                            if is_notes_doc((r.get("metadata") or {}).get("doc_type"))
+                        ]
+                        b_item.lecture_notes = list(dict.fromkeys(filtered_notes))[:2]
                 except Exception as e:
                     logger.warning(f"Lecture notes similarity fallback triggered: {e}")
                     fallback_notes = list(notes_pool[:2])
@@ -1136,6 +1282,8 @@ class EvaluationService:
                     "llm_reported_awarded_marks": float(result.awarded_marks),
                     "backend_recalculated_marks": clamped_awarded,
                     "discrepancy_warning": bundle.rubric_discrepancy,
+                    "choice_group_id": bundle.choice_group_id,
+                    "unmapped_answers": bundle.unmapped_answers or [],
                 },
                 "model_audit": {
                     "primary_model": meta.primary_model,
@@ -1200,6 +1348,8 @@ class EvaluationService:
                             "official_exam_total_marks": b.official_exam_total,
                             "backend_recalculated_marks": 0.0,
                             "discrepancy_warning": b.rubric_discrepancy,
+                            "choice_group_id": b.choice_group_id,
+                            "unmapped_answers": b.unmapped_answers or [],
                         },
                         "model_audit": {
                             "model_used": "deterministic_unattempted_check",
@@ -1259,6 +1409,93 @@ class EvaluationService:
                     batch_count=1,
                 )
 
+    @staticmethod
+    def _enforce_strict_marks_and_choices(
+        bundles: List[_QuestionEvalBundle],
+        eval_by_label: Dict[str, Evaluation],
+    ) -> None:
+        """
+        Backend authoritative enforcement:
+        1. Clamp each question's awarded_marks to [0.0, max_marks].
+        2. Enforce internal choice groups (keep top `choose_count` attempted options, exclude extra OR answers from total).
+        3. Guarantee total awarded marks never exceeds official_exam_total.
+        """
+        # 1. Per-question max bound
+        for b in bundles:
+            ev = eval_by_label.get(b.label)
+            if ev is None:
+                continue
+            q_max = float(b.max_marks or ev.max_marks or 0.0)
+            ev.max_marks = q_max
+            clamped = round(max(0.0, min(float(ev.awarded_marks or 0.0), q_max)), 2)
+            if clamped != ev.awarded_marks:
+                ev.awarded_marks = clamped
+
+        # 2. Internal choice groups
+        grouped: Dict[str, List[Tuple[_QuestionEvalBundle, Evaluation]]] = {}
+        for b in bundles:
+            if not b.choice_group_id:
+                continue
+            ev = eval_by_label.get(b.label)
+            if ev is not None:
+                grouped.setdefault(b.choice_group_id, []).append((b, ev))
+
+        for gid, items in grouped.items():
+            choose_n = max(1, items[0][0].choice_group_choose_count or 1)
+            attempted_items = [
+                (b, ev)
+                for b, ev in items
+                if float(ev.awarded_marks or 0.0) > 0.0 or (b.student_answer or "").strip()
+            ]
+            if len(attempted_items) <= choose_n:
+                continue
+            # Sort highest marks first, keep top `choose_n`
+            ranked = sorted(
+                attempted_items,
+                key=lambda pair: float(pair[1].awarded_marks or 0.0),
+                reverse=True,
+            )
+            for b_ex, ev_ex in ranked[choose_n:]:
+                raw_score = float(ev_ex.awarded_marks or 0.0)
+                ev_data = dict(ev_ex.evidence or {})
+                ev_data["choice_excluded"] = True
+                ev_data["raw_evaluated_marks"] = raw_score
+                ev_data["choice_note"] = (
+                    f"Excluded from exam total under internal choice group '{gid}' "
+                    f"(best {choose_n} option(s) counted)."
+                )
+                if "rubric_verification" in ev_data and isinstance(ev_data["rubric_verification"], dict):
+                    ev_data["rubric_verification"] = {
+                        **ev_data["rubric_verification"],
+                        "backend_recalculated_marks": 0.0,
+                        "choice_excluded": True,
+                    }
+                ev_ex.evidence = ev_data
+                ev_ex.awarded_marks = 0.0
+
+        # 3. Overall exam total cap
+        official_total = next((float(b.official_exam_total) for b in bundles if b.official_exam_total), None)
+        if official_total and official_total > 0.0:
+            running_sum = sum(float(eval_by_label[b.label].awarded_marks or 0.0) for b in bundles if b.label in eval_by_label)
+            if running_sum > official_total + 1e-6:
+                overflow = round(running_sum - official_total, 2)
+                for b in reversed(bundles):
+                    if overflow <= 0:
+                        break
+                    ev = eval_by_label.get(b.label)
+                    if not ev or float(ev.awarded_marks or 0.0) <= 0.0:
+                        continue
+                    cur = float(ev.awarded_marks)
+                    deduct = min(cur, overflow)
+                    ev.awarded_marks = round(max(0.0, cur - deduct), 2)
+                    overflow = round(overflow - deduct, 2)
+                    ev_data = dict(ev.evidence or {})
+                    ev_data["exam_total_capped"] = True
+                    ev_ex_warn = ev_data.get("rubric_verification") or {}
+                    ev_ex_warn["backend_recalculated_marks"] = ev.awarded_marks
+                    ev_data["rubric_verification"] = ev_ex_warn
+                    ev.evidence = ev_data
+
     def _finalize_evaluations(
         self,
         db: Session,
@@ -1267,7 +1504,8 @@ class EvaluationService:
         attempted_bundles: List[_QuestionEvalBundle],
         eval_by_label: Dict[str, Evaluation],
     ) -> AnswerSheet:
-        """Atomically replace prior Evaluation rows, mark sheet evaluated, and index student answers non-fatally."""
+        """Enforce strict limits/choices, atomically replace Evaluation rows, and index student answers non-fatally."""
+        self._enforce_strict_marks_and_choices(bundles, eval_by_label)
         existing_evals = (
             db.query(Evaluation).filter(Evaluation.answer_sheet_id == sheet.id).all()
         )
@@ -1475,7 +1713,18 @@ class EvaluationService:
 
             official_total = next((b.official_exam_total for b in bundles if b.official_exam_total), None)
             discrepancy = next((b.rubric_discrepancy for b in bundles if b.rubric_discrepancy), None)
-            computed_max_sum = round(sum(b.max_marks for b in bundles), 2)
+            unmapped_list = next((b.unmapped_answers for b in bundles if b.unmapped_answers), None) or []
+            seen_cg: set[str] = set()
+            effective_max_items: List[float] = []
+            for b in bundles:
+                if b.choice_group_id:
+                    if b.choice_group_id in seen_cg:
+                        continue
+                    seen_cg.add(b.choice_group_id)
+                    effective_max_items.append(float(b.choice_group_max_marks or b.max_marks))
+                else:
+                    effective_max_items.append(float(b.max_marks))
+            computed_max_sum = round(sum(effective_max_items), 2)
 
             yield {
                 "event": "evaluation_started",
@@ -1486,6 +1735,7 @@ class EvaluationService:
                 "official_exam_total": official_total,
                 "computed_max_sum": computed_max_sum,
                 "rubric_warning": discrepancy,
+                "unmapped_answers": unmapped_list,
                 "primary_model": primary_model,
                 "fallback_model": fallback_model,
                 "question_labels": [b.label for b in bundles],
@@ -1665,6 +1915,7 @@ class EvaluationService:
                 "total_max_marks": computed_max_sum,
                 "percentage": pct,
                 "status": "completed",
+                "unmapped_answers": unmapped_list,
                 "question_summary": q_summary,
                 "sheet": updated,
             }

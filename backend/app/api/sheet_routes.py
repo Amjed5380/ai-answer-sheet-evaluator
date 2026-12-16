@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Respon
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
-from app.api.basket_routes import _get_owned_basket
+from app.api.basket_routes import _get_owned_basket, compute_basket_release_summary
 from app.api.dependencies import require_teacher
 from app.database import get_db
 from app.models import AnswerSheet, Basket, Evaluation, TeacherOverride, User
@@ -13,12 +13,14 @@ from app.schemas import (
     AnswerSheetDetailResponse,
     AnswerSheetSummaryResponse,
     AssignStudentRequest,
+    BasketBulkReleaseResponse,
     EvaluationItemResponse,
     TeacherOverrideRequest,
     TeacherOverrideSummary,
 )
 from app.services.evaluation_service import EvaluationService
-from app.services.pdf_service import PDFValidationError
+from app.services.pdf_service import PDFService, PDFValidationError
+from app.services.reference_service import get_basket_reference_status
 from app.services.student_service import _question_sort_key, compute_sheet_totals, resolve_effective_evaluation
 from app.utils.logging_config import logger
 from app.utils.retry import GeminiExtractionError
@@ -197,6 +199,46 @@ def get_sheet_pdf(
     return Response(content=pdf_bytes, media_type="application/pdf")
 
 
+@router.get("/sheets/{sheet_id}/pages/{page_number}")
+def render_sheet_page_png(
+    sheet_id: int,
+    page_number: int,
+    dpi: int = Query(default=180, ge=72, le=300),
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_teacher),
+):
+    """Render a single page of an answer sheet PDF as a PNG image for side-by-side comparison."""
+    if page_number < 1:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="page_number must be >= 1.")
+    sheet = _get_owned_sheet(db, sheet_id, teacher)
+    try:
+        pdf_bytes = evaluation_service.storage.read_file(sheet.pdf_path)
+    except FileNotFoundError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stored PDF file could not be found.")
+    try:
+        png_bytes = PDFService.render_page_image(pdf_bytes, page_number=page_number, dpi=dpi)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    return Response(content=png_bytes, media_type="image/png")
+
+
+def _require_ready_references(db: Session, basket_id: int, action_label: str) -> None:
+    """Enforce mandatory Question Paper + Marking Scheme & Answer Key readiness before digitization or evaluation."""
+    ref_status = get_basket_reference_status(db, basket_id)
+    if action_label == "digitization" and not ref_status["ready_for_digitization"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=ref_status.get("blocking_reason")
+            or "Upload and process both the Question Paper and Marking Scheme & Official Answer Key before digitizing answer sheets.",
+        )
+    if action_label == "evaluation" and not ref_status["ready_for_evaluation"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=ref_status.get("blocking_reason")
+            or "Upload and process both the Question Paper and Marking Scheme & Official Answer Key before evaluating answer sheets.",
+        )
+
+
 @router.post("/sheets/{sheet_id}/digitize", response_model=AnswerSheetDetailResponse)
 def digitize_sheet(
     sheet_id: int,
@@ -205,6 +247,7 @@ def digitize_sheet(
 ):
     """Run Phase 1 Gemini single-pass digitization on an uploaded answer sheet."""
     sheet = _get_owned_sheet(db, sheet_id, teacher)
+    _require_ready_references(db, sheet.basket_id, "digitization")
     try:
         updated = evaluation_service.digitize_answer_sheet(db, sheet)
     except GeminiExtractionError as e:
@@ -241,6 +284,7 @@ def evaluate_sheet(
     Automatically digitizes first if the sheet has not been extracted yet.
     """
     sheet = _get_owned_sheet(db, sheet_id, teacher)
+    _require_ready_references(db, sheet.basket_id, "evaluation")
     try:
         updated = evaluation_service.evaluate_answer_sheet(
             db=db, sheet=sheet, default_max_marks=default_max_marks
@@ -276,6 +320,7 @@ def evaluate_sheet_stream(
     and final summary via Server-Sent Events (`text/event-stream`).
     """
     sheet = _get_owned_sheet(db, sheet_id, teacher)
+    _require_ready_references(db, sheet.basket_id, "evaluation")
 
     def event_stream():
         try:
@@ -453,6 +498,155 @@ def override_question_evaluation(
         f"({ev.awarded_marks} -> {override.overridden_marks}/{ev.max_marks})."
     )
     return _to_eval_item(ev)
+
+
+@router.post("/baskets/{basket_id}/release", response_model=BasketBulkReleaseResponse)
+def bulk_release_basket_results(
+    basket_id: int,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_teacher),
+):
+    """
+    Atomically release all eligible evaluated answer sheets in an exam basket to their linked students.
+    Prevents partial releases, excludes incomplete/failed/unlinked sheets, and guards against duplicate releases.
+    """
+    basket = _get_owned_basket(db, basket_id, teacher)
+    sheets = (
+        db.query(AnswerSheet)
+        .filter(AnswerSheet.basket_id == basket.id)
+        .order_by(AnswerSheet.id.asc())
+        .all()
+    )
+    if not sheets:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No answer sheets found in this exam to release.",
+        )
+
+    eligible_to_release: List[AnswerSheet] = []
+    already_published = 0
+    incomplete_count = 0
+    unlinked_count = 0
+
+    for sh in sheets:
+        has_evals = bool(sh.evaluations and len(sh.evaluations) > 0)
+        if sh.status not in ("evaluated", "reviewed") or not has_evals:
+            incomplete_count += 1
+            continue
+        if sh.student_id is None:
+            unlinked_count += 1
+            continue
+        if sh.is_published:
+            already_published += 1
+            continue
+        eligible_to_release.append(sh)
+
+    if not eligible_to_release:
+        if already_published > 0 and incomplete_count == 0 and unlinked_count == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="All eligible evaluated results for this exam are already released.",
+            )
+        if already_published > 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"No additional evaluated sheets ready for release "
+                    f"({already_published} already released, {incomplete_count} incomplete/failed, {unlinked_count} unlinked)."
+                ),
+            )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"No eligible evaluated sheets are ready for release "
+                f"({incomplete_count} incomplete/not evaluated, {unlinked_count} missing registered student link)."
+            ),
+        )
+
+    released_ids: List[int] = []
+    now_utc = datetime.now(timezone.utc)
+    try:
+        for sh in eligible_to_release:
+            sh.is_published = True
+            sh.published_at = now_utc
+            if sh.status == "evaluated":
+                sh.status = "reviewed"
+            released_ids.append(sh.id)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.error(f"Atomic bulk release failed for basket={basket_id}: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Bulk release transaction failed; zero sheets were modified.",
+        )
+
+    db.refresh(basket)
+    summary = compute_basket_release_summary(basket)
+    logger.info(
+        f"Teacher {teacher.id} bulk-released {len(released_ids)} sheet(s) in basket={basket_id}."
+    )
+    return BasketBulkReleaseResponse(
+        basket_id=basket.id,
+        action="released",
+        release_status=summary["release_status"],
+        released_count=len(released_ids),
+        already_released_count=already_published,
+        unpublished_count=0,
+        skipped_incomplete_count=incomplete_count,
+        skipped_unlinked_count=unlinked_count,
+        message=f"Successfully released {len(released_ids)} student result(s).",
+    )
+
+
+@router.post("/baskets/{basket_id}/unpublish", response_model=BasketBulkReleaseResponse)
+def bulk_unpublish_basket_results(
+    basket_id: int,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_teacher),
+):
+    """Withdraw student result visibility across all published sheets in an exam basket atomically."""
+    basket = _get_owned_basket(db, basket_id, teacher)
+    published_sheets = (
+        db.query(AnswerSheet)
+        .filter(AnswerSheet.basket_id == basket.id, AnswerSheet.is_published == True)
+        .all()
+    )
+    if not published_sheets:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No released results exist in this exam to withdraw.",
+        )
+
+    withdrawn_ids: List[int] = []
+    try:
+        for sh in published_sheets:
+            sh.is_published = False
+            sh.published_at = None
+            withdrawn_ids.append(sh.id)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.error(f"Atomic bulk unpublish failed for basket={basket_id}: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to withdraw exam results cleanly.",
+        )
+
+    db.refresh(basket)
+    summary = compute_basket_release_summary(basket)
+    logger.info(f"Teacher {teacher.id} withdrew {len(withdrawn_ids)} released sheet(s) in basket={basket_id}.")
+    return BasketBulkReleaseResponse(
+        basket_id=basket.id,
+        action="unpublished",
+        release_status=summary["release_status"],
+        released_count=0,
+        already_released_count=0,
+        unpublished_count=len(withdrawn_ids),
+        skipped_incomplete_count=summary["incomplete_sheet_count"],
+        skipped_unlinked_count=summary["unlinked_sheet_count"],
+        message=f"Withdrew student access for {len(withdrawn_ids)} result(s).",
+    )
 
 
 @router.delete("/sheets/{sheet_id}")

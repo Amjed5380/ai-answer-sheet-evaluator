@@ -11,7 +11,12 @@ from app.schemas import (
     BasketUpdateRequest,
     ReferenceDocumentResponse,
 )
-from app.services.chunking_service import VALID_DOC_TYPES
+from app.services.chunking_service import (
+    VALID_DOC_TYPES,
+    is_notes_doc,
+    is_question_paper_doc,
+    is_scheme_or_key_doc,
+)
 from app.services.reference_service import ReferenceService
 from app.utils.logging_config import logger
 
@@ -35,7 +40,61 @@ def _get_owned_basket(db: Session, basket_id: int, teacher: User) -> Basket:
     return basket
 
 
+def compute_basket_release_summary(basket: Basket) -> dict:
+    sheets = list(basket.answer_sheets or [])
+    eligible = [
+        s
+        for s in sheets
+        if s.status in ("evaluated", "reviewed")
+        and len(list(s.evaluations or [])) > 0
+        and s.student_id is not None
+    ]
+    published = [s for s in eligible if bool(getattr(s, "is_published", False))]
+    pending_release = [s for s in eligible if not bool(getattr(s, "is_published", False))]
+    incomplete = [
+        s
+        for s in sheets
+        if s.status not in ("evaluated", "reviewed") or len(list(s.evaluations or [])) == 0
+    ]
+    unlinked = [
+        s
+        for s in sheets
+        if s.status in ("evaluated", "reviewed")
+        and len(list(s.evaluations or [])) > 0
+        and s.student_id is None
+    ]
+    if not eligible:
+        release_status = "draft"
+    elif len(published) > 0 and len(pending_release) == 0:
+        release_status = "released"
+    else:
+        release_status = "ready_to_release"
+
+    return {
+        "release_status": release_status,
+        "ready_to_release_count": len(pending_release),
+        "published_sheet_count": len(published),
+        "incomplete_sheet_count": len(incomplete),
+        "unlinked_sheet_count": len(unlinked),
+    }
+
+
 def _to_basket_response(basket: Basket) -> BasketResponse:
+    refs = list(basket.reference_documents or [])
+    qp_status = getattr(basket, "question_paper_status", None) or "pending"
+    qp_struct = getattr(basket, "question_paper_structure", None)
+    has_qp = bool(
+        qp_status == "processed"
+        and qp_struct
+        and any(is_question_paper_doc(r.doc_type) and getattr(r, "processing_status", "processed") == "processed" for r in refs)
+    )
+    has_scheme_key = any(
+        is_scheme_or_key_doc(r.doc_type) and getattr(r, "processing_status", "processed") == "processed"
+        for r in refs
+    )
+    has_notes = any(is_notes_doc(r.doc_type) for r in refs)
+    rel = compute_basket_release_summary(basket)
+
     return BasketResponse(
         id=basket.id,
         name=basket.name,
@@ -43,8 +102,19 @@ def _to_basket_response(basket: Basket) -> BasketResponse:
         class_name=basket.class_name,
         created_by=basket.created_by,
         created_at=basket.created_at,
-        reference_count=len(basket.reference_documents or []),
+        reference_count=len(refs),
         sheet_count=len(basket.answer_sheets or []),
+        has_question_paper=has_qp,
+        has_marking_scheme_answer_key=has_scheme_key,
+        has_additional_notes=has_notes,
+        question_paper_status=qp_status,
+        question_paper_error=getattr(basket, "question_paper_error", None),
+        question_paper_structure=qp_struct,
+        release_status=rel["release_status"],
+        ready_to_release_count=rel["ready_to_release_count"],
+        published_sheet_count=rel["published_sheet_count"],
+        incomplete_sheet_count=rel["incomplete_sheet_count"],
+        unlinked_sheet_count=rel["unlinked_sheet_count"],
     )
 
 
@@ -137,14 +207,17 @@ def delete_basket(
 )
 async def upload_reference_document(
     basket_id: int,
-    doc_type: str = Form(..., description="answer_key, marking_scheme, or lecture_notes"),
+    doc_type: str = Form(
+        ...,
+        description="question_paper, marking_scheme_answer_key, or additional_notes (legacy aliases also accepted)",
+    ),
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     teacher: User = Depends(require_teacher),
 ):
     """
-    Upload an Answer Key, Marking Scheme, or Lecture Notes file (.pdf, .txt, .md)
-    for an exam basket, chunk it structurally, and index it in ChromaDB.
+    Upload a Question Paper, Combined Marking Scheme & Official Answer Key, or Additional Notes
+    (.pdf, .txt, .md) for an exam basket, process/structure it, and index it in ChromaDB.
     """
     _get_owned_basket(db, basket_id, teacher)
 

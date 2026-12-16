@@ -5,7 +5,21 @@ import pymupdf
 
 
 SUPPORTED_REFERENCE_EXTENSIONS = {".pdf", ".txt", ".md"}
-VALID_DOC_TYPES = {"answer_key", "marking_scheme", "lecture_notes"}
+PRIMARY_DOC_TYPES = {"question_paper", "marking_scheme_answer_key", "additional_notes"}
+LEGACY_DOC_TYPE_ALIASES = {"answer_key", "marking_scheme", "lecture_notes"}
+VALID_DOC_TYPES = PRIMARY_DOC_TYPES | LEGACY_DOC_TYPE_ALIASES
+
+
+def is_scheme_or_key_doc(doc_type: Optional[str]) -> bool:
+    return (doc_type or "") in ("marking_scheme_answer_key", "marking_scheme", "answer_key")
+
+
+def is_notes_doc(doc_type: Optional[str]) -> bool:
+    return (doc_type or "") in ("additional_notes", "lecture_notes")
+
+
+def is_question_paper_doc(doc_type: Optional[str]) -> bool:
+    return (doc_type or "") == "question_paper"
 
 
 @dataclass
@@ -557,7 +571,7 @@ def chunk_reference_document(
     chunks: List[DocumentChunk] = []
     chunk_idx = 0
 
-    if doc_type in ("answer_key", "marking_scheme"):
+    if is_scheme_or_key_doc(doc_type):
         exam_total = extract_exam_total_marks(text) or 0.0
         sections = _parse_question_sections(text)
         if sections:

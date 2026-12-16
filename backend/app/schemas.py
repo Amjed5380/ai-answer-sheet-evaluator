@@ -568,6 +568,17 @@ class BasketResponse(BaseModel):
     created_at: Optional[datetime] = None
     reference_count: int = 0
     sheet_count: int = 0
+    has_question_paper: bool = False
+    has_marking_scheme_answer_key: bool = False
+    has_additional_notes: bool = False
+    question_paper_status: str = "pending"
+    question_paper_error: Optional[str] = None
+    question_paper_structure: Optional[Dict[str, Any]] = None
+    release_status: Literal["draft", "ready_to_release", "released"] = "draft"
+    ready_to_release_count: int = 0
+    published_sheet_count: int = 0
+    incomplete_sheet_count: int = 0
+    unlinked_sheet_count: int = 0
 
 
 class ReferenceDocumentResponse(BaseModel):
@@ -578,8 +589,195 @@ class ReferenceDocumentResponse(BaseModel):
     doc_type: str
     file_name: str
     file_path: str
+    processing_status: str = "processed"
+    structured_data: Optional[Dict[str, Any]] = None
+    error_message: Optional[str] = None
     uploaded_at: Optional[datetime] = None
     chunks_indexed: Optional[int] = None
+
+
+class QuestionPaperSubQuestion(BaseModel):
+    sub_question: str = Field(..., description="Lowercase subpart identifier e.g. 'a', 'b', 'i'")
+    label: str = Field(..., description="Normalized full label e.g. '1(a)'")
+    question_text: str = Field(default="", description="Question prompt/subpart text")
+    max_marks: float = Field(..., ge=0.0, description="Marks allotted exclusively to this subpart")
+    choice_group_id: Optional[str] = Field(default=None, description="Choice group ID if OR/any-N applies within parent")
+
+
+class QuestionPaperQuestion(BaseModel):
+    question_number: str = Field(..., description="Canonical main question number string e.g. '1', '2'")
+    label: str = Field(..., description="Display label e.g. 'Q1'")
+    question_text: str = Field(default="", description="Main question stem")
+    max_marks: float = Field(..., gt=0.0, description="Authoritative total maximum marks for this question")
+    is_compulsory: bool = Field(default=True, description="False if part of an optional OR/Any-N choice group")
+    choice_group_id: Optional[str] = Field(default=None, description="Choice group ID if optional")
+    sub_questions: List[QuestionPaperSubQuestion] = Field(default_factory=list)
+
+
+class InternalChoiceGroup(BaseModel):
+    group_id: str = Field(..., description="Unique group ID e.g. 'choice_part_b'")
+    description: str = Field(default="", description="Rule description e.g. 'Answer Q5(a) OR Q5(b)'")
+    question_labels: List[str] = Field(default_factory=list, description="Included labels e.g. ['5(a)', '5(b)']")
+    required_count: int = Field(default=1, ge=1)
+    max_group_marks: float = Field(..., gt=0.0)
+
+
+class QuestionPaperStructure(BaseModel):
+    exam_title: Optional[str] = Field(default=None)
+    total_max_marks: float = Field(..., gt=0.0, description="Authoritative maximum total marks of the exam")
+    instructions: List[str] = Field(default_factory=list)
+    internal_choice_groups: List[InternalChoiceGroup] = Field(default_factory=list)
+    questions: List[QuestionPaperQuestion] = Field(default_factory=list)
+
+
+class BasketBulkReleaseResponse(BaseModel):
+    basket_id: int
+    action: Literal["released", "unpublished"]
+    release_status: Literal["draft", "ready_to_release", "released"]
+    released_count: int = 0
+    already_released_count: int = 0
+    unpublished_count: int = 0
+    skipped_incomplete_count: int = 0
+    skipped_unlinked_count: int = 0
+    message: str
+
+
+# ------------------------------------------------------------------------------
+# Answer Sheet Similarity, Side-by-Side Comparison & AI Investigation Schemas
+# ------------------------------------------------------------------------------
+
+class SimilarityCompareRequest(BaseModel):
+    force_recompute: bool = False
+
+
+class SimilarityReviewUpdateRequest(BaseModel):
+    review_status: Literal["unreviewed", "under_review", "cleared", "flagged_confirmed"]
+    review_notes: Optional[str] = Field(default=None, max_length=4000)
+
+
+class SimilarityInvestigateRequest(BaseModel):
+    include_visual_verification: bool = False
+    force_reanalyze: bool = False
+
+
+class SimilarityQuestionMatchResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: Optional[int] = None
+    question_number: str
+    sub_question: Optional[str] = None
+    question_label: str = ""
+    question_score: float
+    ngram_score: float
+    jaccard_score: float
+    rare_phrase_score: float
+    shared_mistake_score: float
+    matching_phrases: List[Dict[str, Any]] = Field(default_factory=list)
+    shared_mistakes: List[Dict[str, Any]] = Field(default_factory=list)
+    a_page_numbers: List[int] = Field(default_factory=list)
+    b_page_numbers: List[int] = Field(default_factory=list)
+
+
+class SimilarityPairSummaryResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    run_id: int
+    basket_id: int
+    sheet_a_id: int
+    sheet_b_id: int
+    student_a_name: Optional[str] = None
+    student_a_roll: Optional[str] = None
+    student_b_name: Optional[str] = None
+    student_b_roll: Optional[str] = None
+    overall_score: float
+    risk_level: Literal["low", "moderate", "high"]
+    matching_question_count: int
+    matching_phrase_count: int
+    shared_mistake_count: int
+    review_status: Literal["unreviewed", "under_review", "cleared", "flagged_confirmed"] = "unreviewed"
+    review_notes: Optional[str] = None
+    reviewed_at: Optional[datetime] = None
+    has_ai_report: bool = False
+
+
+class SimilarityRunSummaryResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    basket_id: int
+    status: str
+    eligible_sheet_count: int
+    ineligible_sheet_count: int
+    total_pairs: int
+    flagged_pair_count: int
+    cached: bool = False
+    ineligible_details: List[Dict[str, Any]] = Field(default_factory=list)
+    config_snapshot: Optional[Dict[str, Any]] = None
+    created_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+
+
+class SimilarityRunDetailResponse(SimilarityRunSummaryResponse):
+    pairs: List[SimilarityPairSummaryResponse] = Field(default_factory=list)
+
+
+class AISimilarityQuestionFinding(BaseModel):
+    question_label: str
+    assessment: str
+    identical_passages: List[str] = Field(default_factory=list)
+    shared_unusual_mistakes: List[str] = Field(default_factory=list)
+    independent_differences: List[str] = Field(default_factory=list)
+    common_terminology_note: str = ""
+
+
+class AISimilarityReportOutput(BaseModel):
+    """Structured output generated independently by the LLM from ONLY Sheet A & Sheet B digitized answers."""
+    classification: Literal["likely_similar_source", "inconclusive", "no_strong_evidence"]
+    confidence: float = Field(..., ge=0.0, le=1.0)
+    executive_summary: str
+    question_wise_findings: List[AISimilarityQuestionFinding] = Field(default_factory=list)
+    exact_matching_passages: List[str] = Field(default_factory=list)
+    shared_mistakes: List[str] = Field(default_factory=list)
+    differences: List[str] = Field(default_factory=list)
+    common_technical_content_note: str = ""
+    potential_copying_indicators: List[str] = Field(default_factory=list)
+    final_conclusion: str
+    recommendation_for_teacher: str
+
+
+class SimilarityAIReportResponse(BaseModel):
+    id: int
+    comparison_id: int
+    classification: Literal["likely_similar_source", "inconclusive", "no_strong_evidence"]
+    confidence: float
+    report_data: Dict[str, Any]
+    model_audit: Optional[Dict[str, Any]] = None
+    disclaimer: str = "Investigative AI assessment for teacher review only — not proof of academic misconduct."
+    created_at: Optional[datetime] = None
+
+
+class SimilarityComparisonDetailResponse(SimilarityPairSummaryResponse):
+    question_matches: List[SimilarityQuestionMatchResponse] = Field(default_factory=list)
+    ai_report: Optional[SimilarityAIReportResponse] = None
+
+
+class SideBySideSheetPayload(BaseModel):
+    sheet_id: int
+    student_name: Optional[str] = None
+    roll_number: Optional[str] = None
+    total_pages: int = 1
+    answers: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class SideBySidePapersResponse(BaseModel):
+    comparison_id: int
+    basket_id: int
+    sheet_a: SideBySideSheetPayload
+    sheet_b: SideBySideSheetPayload
+    question_matches: List[SimilarityQuestionMatchResponse] = Field(default_factory=list)
+    review_status: str
+    review_notes: Optional[str] = None
 
 
 # ------------------------------------------------------------------------------

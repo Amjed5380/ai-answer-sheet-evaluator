@@ -280,24 +280,28 @@ class TutorRetrievalService:
             except Exception as e:
                 logger.debug(f"Semantic reference query skipped for basket={basket_id}: {e}")
         elif len(collected) < 3:
-            # Supplement focused question scheme only with supporting lecture_notes (avoid pulling unrelated Q rubrics)
+            # Supplement focused question scheme only with supporting additional_notes / lecture_notes
             try:
-                notes_hits = vs.query_similar(
-                    VectorStore.COLLECTION_REFERENCE_CHUNKS,
-                    query_text=message[:600],
-                    n_results=2,
-                    where={"basket_id": basket_id, "doc_type": "lecture_notes"},
-                )
-                for item in notes_hits:
-                    cid = str(item.get("id") or "")
-                    if cid and cid not in seen_ids:
-                        seen_ids.add(cid)
-                        collected.append(item)
+                for note_type in ("additional_notes", "lecture_notes"):
+                    notes_hits = vs.query_similar(
+                        VectorStore.COLLECTION_REFERENCE_CHUNKS,
+                        query_text=message[:600],
+                        n_results=2,
+                        where={"basket_id": basket_id, "doc_type": note_type},
+                    )
+                    for item in notes_hits:
+                        cid = str(item.get("id") or "")
+                        if cid and cid not in seen_ids:
+                            seen_ids.add(cid)
+                            collected.append(item)
             except Exception as e:
-                logger.debug(f"Supporting lecture_notes query skipped for basket={basket_id}: {e}")
+                logger.debug(f"Supporting additional_notes query skipped for basket={basket_id}: {e}")
 
         citations: List[TutorSourceCitation] = []
         doc_type_labels = {
+            "question_paper": "Question Paper",
+            "marking_scheme_answer_key": "Marking Scheme & Answer Key",
+            "additional_notes": "Additional Notes",
             "marking_scheme": "Marking Scheme",
             "answer_key": "Answer Key",
             "lecture_notes": "Lecture Notes",

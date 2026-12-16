@@ -357,7 +357,12 @@ class StudentService:
             )
             for item in chunks:
                 meta = item.get("metadata") or {}
-                if meta.get("doc_type") not in ("marking_scheme", "answer_key"):
+                if meta.get("doc_type") not in (
+                    "question_paper",
+                    "marking_scheme_answer_key",
+                    "marking_scheme",
+                    "answer_key",
+                ):
                     continue
                 q_no = str(meta.get("question_no") or "")
                 sub_q = str(meta.get("sub_question") or "").lower()

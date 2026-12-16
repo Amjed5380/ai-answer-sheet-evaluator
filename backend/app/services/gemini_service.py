@@ -8,8 +8,12 @@ from google.genai.errors import ClientError
 from pydantic import BaseModel
 
 from app.config import settings
-from app.schemas import CompactExtractionResult, ExtractionResult, TokenUsage
-from app.prompts.extraction_prompt import EXACT_SYSTEM_INSTRUCTION, ADDITIONAL_EXTRACTION_GUIDELINES
+from app.schemas import CompactExtractionResult, ExtractionResult, QuestionPaperStructure, TokenUsage
+from app.prompts.extraction_prompt import (
+    EXACT_SYSTEM_INSTRUCTION,
+    ADDITIONAL_EXTRACTION_GUIDELINES,
+    QUESTION_PAPER_EXTRACTION_PROMPT,
+)
 from app.utils.logging_config import logger, log_api_metrics
 from app.utils.retry import execute_with_retry, GeminiExtractionError
 
@@ -101,10 +105,91 @@ class GeminiService:
         parsed = self._parse_structured_response(response, schema)
         return parsed, usage, duration, retries
 
+    def extract_question_paper_from_pdf(
+        self,
+        pdf_bytes: bytes,
+        filename: str = "question_paper.pdf",
+    ) -> Tuple[QuestionPaperStructure, TokenUsage, float, int]:
+        """Extract structured hierarchy, marks, and choice groups from an official Question Paper PDF."""
+        import time
+        if not self.is_configured():
+            raise GeminiExtractionError(
+                "Gemini API is not configured. Please set GEMINI_API_KEY in your .env file."
+            )
+        start_time = time.time()
+        file_size = len(pdf_bytes)
+        uploaded_file = None
+        use_files_api = file_size >= settings.INLINE_BYTES_THRESHOLD_BYTES
+
+        try:
+            prompt_part = types.Part.from_text(
+                text=f"{QUESTION_PAPER_EXTRACTION_PROMPT}\n\nQuestion Paper File: '{filename}'."
+            )
+            if use_files_api:
+                with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp_file:
+                    tmp_file.write(pdf_bytes)
+                    tmp_path = tmp_file.name
+                try:
+                    uploaded_file = self.client.files.upload(file=tmp_path, mime_type="application/pdf")
+                    content_parts = [uploaded_file, prompt_part]
+                finally:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+            else:
+                pdf_part = types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
+                content_parts = [pdf_part, prompt_part]
+
+            cfg = self._build_generate_config(
+                response_schema=QuestionPaperStructure,
+                system_instruction="You extract official exam question papers verbatim into structured JSON hierarchy.",
+                use_high_res=False,
+                include_optional_tuning=True,
+            )
+            try:
+                response, retries = execute_with_retry(
+                    lambda: self.client.models.generate_content(
+                        model=self.model_name,
+                        contents=content_parts,
+                        config=cfg,
+                    ),
+                    operation_name="Gemini Question Paper Extraction",
+                )
+            except ClientError:
+                base_cfg = self._build_generate_config(
+                    response_schema=QuestionPaperStructure,
+                    system_instruction="You extract official exam question papers verbatim into structured JSON hierarchy.",
+                    use_high_res=False,
+                    include_optional_tuning=False,
+                )
+                response, retries = execute_with_retry(
+                    lambda: self.client.models.generate_content(
+                        model=self.model_name,
+                        contents=content_parts,
+                        config=base_cfg,
+                    ),
+                    operation_name="Gemini Question Paper Extraction",
+                )
+
+            duration = time.time() - start_time
+            usage = TokenUsage(
+                input_tokens=getattr(response.usage_metadata, "prompt_token_count", None) if hasattr(response, "usage_metadata") and response.usage_metadata else None,
+                output_tokens=getattr(response.usage_metadata, "candidates_token_count", None) if hasattr(response, "usage_metadata") and response.usage_metadata else None,
+                total_tokens=getattr(response.usage_metadata, "total_token_count", None) if hasattr(response, "usage_metadata") and response.usage_metadata else None,
+            )
+            qp = self._parse_structured_response(response, QuestionPaperStructure)
+            return qp, usage, duration, retries
+        finally:
+            if uploaded_file is not None:
+                try:
+                    self.client.files.delete(name=uploaded_file.name)
+                except Exception:
+                    pass
+
     def extract_from_pdf_bytes(
         self,
         pdf_bytes: bytes,
-        filename: str = "answersheet.pdf"
+        filename: str = "answersheet.pdf",
+        question_paper_context: Optional[str] = None,
     ) -> Tuple[ExtractionResult, TokenUsage, float, int]:
         """
         Sends the complete PDF to Gemini in a SINGLE model request.
@@ -125,8 +210,10 @@ class GeminiService:
         use_files_api = file_size >= settings.INLINE_BYTES_THRESHOLD_BYTES
 
         try:
+            qp_block = f"\n\n{question_paper_context}\n" if question_paper_context else ""
             prompt_text = (
-                f"{ADDITIONAL_EXTRACTION_GUIDELINES}\n\n"
+                f"{ADDITIONAL_EXTRACTION_GUIDELINES}"
+                f"{qp_block}\n\n"
                 f"Please transcribe and digitize the attached student answer sheet '{filename}' "
                 f"completely and verbatim question-by-question according to the forensic rules."
             )
