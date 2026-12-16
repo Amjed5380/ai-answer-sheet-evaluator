@@ -153,6 +153,15 @@ def exchange_supabase_session(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Supabase session expired. Please sign in again.",
         )
+    except jwt.ImmatureSignatureError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=(
+                "Sign-in failed because your device or server clock is out of sync "
+                "(token issued ahead of current time: iat). "
+                "Please sync your device's system clock automatically and try again."
+            ),
+        )
     except PermissionError as e:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

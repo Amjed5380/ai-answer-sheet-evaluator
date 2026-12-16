@@ -969,6 +969,7 @@ class AnswerSheetSummaryResponse(BaseModel):
     student_name: Optional[str] = None
     roll_number: Optional[str] = None
     pdf_path: str
+    pdf_url: Optional[str] = None
     status: str
     is_published: bool = False
     published_at: Optional[datetime] = None
@@ -999,6 +1000,7 @@ class StudentExamItem(BaseModel):
     exam_date: Optional[datetime] = None
     published_at: Optional[datetime] = None
     roll_number: Optional[str] = None
+    pdf_url: Optional[str] = None
     is_published: bool = False
     result_status: Literal["released", "awaiting_release", "pending_evaluation"]
     marks_obtained: Optional[float] = None
@@ -1068,6 +1070,7 @@ class StudentExamDetailResponse(BaseModel):
     published_at: Optional[datetime] = None
     student_name: Optional[str] = None
     roll_number: Optional[str] = None
+    pdf_url: Optional[str] = None
     total_marks_obtained: float
     max_marks: float
     official_total_marks: Optional[float] = None

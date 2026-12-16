@@ -432,7 +432,9 @@ class SimilarityService:
         # Read actual PDF page count cleanly via PDFService without calling Gemini
         total_pages = max_page
         try:
-            pdf_bytes = self.storage.read_file(sheet.pdf_path)
+            pdf_bytes = PDFService.read_pdf_with_fallback(
+                self.storage, sheet.pdf_path, getattr(sheet, "pdf_url", None)
+            )
             total_pages = max(1, PDFService.get_page_count(pdf_bytes))
         except Exception:
             pass

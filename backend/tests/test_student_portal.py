@@ -737,3 +737,34 @@ def test_tutor_ordinal_and_typo_question_extraction_and_scoped_retrieval(portal_
     assert '<untrusted_reference_material source="marking_scheme" question="1">' in called_prompt
     assert '<untrusted_reference_material source="marking_scheme" question="2">' not in called_prompt
 
+
+def test_student_exam_detail_and_dashboard_expose_pdf_url_with_remote_fallback(portal_env):
+    """Ensure Student dashboard/detail APIs expose pdf_url and student PDF endpoint falls back to pdf_url when local file is absent."""
+    from unittest.mock import patch
+    from app.api.student_routes import student_service as route_student_service
+
+    client, db, tokens, _, _ = portal_env
+    sheet101 = db.query(AnswerSheet).filter(AnswerSheet.id == 101).first()
+    sample_url = "https://example.supabase.co/storage/v1/object/public/answer-sheets/exams/10/amjed_java.pdf"
+    sheet101.pdf_url = sample_url
+
+    dash = client.get("/api/student/dashboard", headers=_auth(tokens["student1"]))
+    assert dash.status_code == 200
+    items = [e for e in dash.json()["exams"] if e["sheet_id"] == 101]
+    assert len(items) == 1
+    assert items[0]["pdf_url"] == sample_url
+
+    detail = client.get("/api/student/exams/101", headers=_auth(tokens["student1"]))
+    assert detail.status_code == 200
+    assert detail.json()["pdf_url"] == sample_url
+
+    # Remove local file to simulate viewing from another machine
+    route_student_service.storage.delete_file(sheet101.pdf_path)
+    remote_pdf = _make_pdf_bytes("Remote Supabase PDF")
+    fake_resp = MagicMock(status_code=200, content=remote_pdf)
+    with patch("app.services.pdf_service.httpx.get", return_value=fake_resp):
+        pdf_res = client.get("/api/student/exams/101/pdf", headers=_auth(tokens["student1"]))
+        assert pdf_res.status_code == 200
+        assert pdf_res.content == remote_pdf
+
+

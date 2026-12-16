@@ -31,6 +31,24 @@ function readPendingSignup() {
   }
 }
 
+function isClockSkewError(err) {
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    msg.includes('not yet valid') ||
+    msg.includes('(iat)') ||
+    msg.includes('clock skew') ||
+    msg.includes('clock is out of sync') ||
+    msg.includes('ahead of current time')
+  );
+}
+
+function formatAuthError(err, fallbackMessage) {
+  if (isClockSkewError(err)) {
+    return 'Your device clock appears out of sync with the authentication server. Please enable automatic date & time sync in your device settings and try signing in again.';
+  }
+  return err?.message || fallbackMessage;
+}
+
 export default function AuthPage({ onAuthSuccess }) {
   // 'login' | 'register' | 'verify_notice' | 'forgot' | 'reset_password' | 'google_onboarding'
   const [mode, setMode] = useState(() => {
@@ -77,16 +95,40 @@ export default function AuthPage({ onAuthSuccess }) {
       const effectiveName = extra.name ?? pendingLocal?.name ?? null;
       const effectiveTeacherId = extra.teacherUniqueId ?? pendingLocal?.teacherUniqueId ?? null;
 
-      const res = await exchangeSupabaseSession({
-        accessToken,
-        role: effectiveRole,
-        name: effectiveName,
-        teacherUniqueId: effectiveTeacherId,
-        rememberMe,
-      });
+      const attemptExchange = (tokenToUse) =>
+        exchangeSupabaseSession({
+          accessToken: tokenToUse,
+          role: effectiveRole,
+          name: effectiveName,
+          teacherUniqueId: effectiveTeacherId,
+          rememberMe,
+        });
+
+      let res;
+      let tokenUsed = accessToken;
+      try {
+        res = await attemptExchange(tokenUsed);
+      } catch (err) {
+        if (!isClockSkewError(err)) {
+          throw err;
+        }
+        // Wait ~2.5s and retry token fetch/exchange once for minor client/server clock skew
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+        if (supabase) {
+          const { data: refreshed } = await supabase.auth.getSession();
+          if (refreshed?.session?.access_token) {
+            tokenUsed = refreshed.session.access_token;
+          }
+        }
+        try {
+          res = await attemptExchange(tokenUsed);
+        } catch (retryErr) {
+          throw new Error(formatAuthError(retryErr, 'Could not complete sign-in.'));
+        }
+      }
 
       if (res.needs_onboarding) {
-        setPendingToken(accessToken);
+        setPendingToken(tokenUsed);
         setPendingEmail(res.email || '');
         setName(res.suggested_name || '');
         setRole('student');
@@ -125,7 +167,7 @@ export default function AuthPage({ onAuthSuccess }) {
       try {
         await completeSupabaseExchange(data.session.access_token);
       } catch (err) {
-        if (active) setError(err.message || 'Could not complete sign-in.');
+        if (active) setError(formatAuthError(err, 'Could not complete sign-in.'));
       } finally {
         if (active) setLoading(false);
       }
@@ -141,7 +183,7 @@ export default function AuthPage({ onAuthSuccess }) {
         setLoading(true);
         completeSupabaseExchange(session.access_token)
           .catch((err) => {
-            if (active) setError(err.message || 'Could not complete sign-in.');
+            if (active) setError(formatAuthError(err, 'Could not complete sign-in.'));
           })
           .finally(() => {
             if (active) setLoading(false);
@@ -283,7 +325,7 @@ export default function AuthPage({ onAuthSuccess }) {
         onAuthSuccess(data.user);
       }
     } catch (err) {
-      setError(err.message || 'Authentication failed.');
+      setError(formatAuthError(err, 'Authentication failed.'));
     } finally {
       setLoading(false);
     }
@@ -393,10 +435,10 @@ export default function AuthPage({ onAuthSuccess }) {
           <BookOpenCheck className="h-8 w-8" />
         </div>
         <h2 className="mt-4 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
-          AI Answer Sheet Evaluator
+          Red<span className="text-[#800020]">ink</span>
         </h2>
         <p className="mt-1.5 text-[15px] text-slate-600">
-          Automated Handwritten Digitization &amp; Rubric Grading
+          AI Answer Sheet Evaluator
         </p>
       </div>
 

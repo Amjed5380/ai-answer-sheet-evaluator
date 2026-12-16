@@ -850,3 +850,306 @@ def test_parallel_streaming_balanced_batches_and_batched_lecture_notes(tmp_path)
     assert events[-1]["event"] == "evaluation_completed"
     assert events[-1]["total_awarded_marks"] == 90.0
 
+
+def test_partial_failure_preserves_status_and_resumes_idempotently(tmp_path):
+    """
+    If batch 1 succeeds and batch 2 fails:
+    - Sheet stays un-evaluated ('extracted') and un-publishable.
+    - Completed batch 1 rows are persisted safely without duplicates.
+    - Retrying resumes only remaining batch 2 questions cleanly and marks 'evaluated'.
+    """
+    import re
+    from sqlalchemy import create_engine
+    from sqlalchemy.dialects.postgresql import JSONB
+    from sqlalchemy.ext.compiler import compiles
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.database import Base
+    from app.models import Basket, Evaluation, User
+
+    @compiles(JSONB, "sqlite")
+    def _compile_jsonb_s(element, compiler, **kw):
+        return "JSON"
+
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    db = SessionLocal()
+
+    teacher = User(id=1, email="t@t.edu", name="T", hashed_password="x", role="teacher")
+    basket = Basket(id=1, name="Exam", subject="CS", created_by=1)
+    answers = [
+        {"question_number": str(i), "page_numbers": [1], "content_blocks": [{"type": "text", "text": f"Ans {i}"}]}
+        for i in range(1, 11)
+    ]
+    sheet = AnswerSheet(
+        id=1,
+        basket_id=1,
+        pdf_path="s1.pdf",
+        extracted_data={"student_metadata": {"total_pages_processed": 1}, "answers": answers},
+        status="extracted",
+    )
+    db.add_all([teacher, basket, sheet])
+    db.commit()
+
+    storage = LocalStorageProvider(base_dir=tmp_path / "storage")
+    vstore = VectorStore(chroma_dir=tmp_path / "chroma", embedding_provider=FakeEmbeddingProvider())
+    vstore.add_chunks(
+        VectorStore.COLLECTION_REFERENCE_CHUNKS,
+        chunks=[f"Question {i} [Max Marks: 5]\nAnswer {i}" for i in range(1, 11)],
+        metadatas=[
+            {"basket_id": 1, "doc_id": f"ref_{i}", "doc_type": "marking_scheme_answer_key", "question_no": str(i), "sub_question": "", "max_marks": 5.0}
+            for i in range(1, 11)
+        ],
+    )
+
+    fail_second_batch = {"flag": True}
+    seen_labels_per_call = []
+
+    def fake_gen(prompt, schema, system_prompt="", **kwargs):
+        labels = re.findall(r"### Question Label: `([^`]+)`", prompt)
+        seen_labels_per_call.append(labels)
+        if fail_second_batch["flag"] and any(int(l) > 5 for l in labels):
+            raise RuntimeError("Evaluation failed across both primary and fallback models. Primary: Request timed out. | Fallback: 503 UNAVAILABLE.")
+        items = [
+            SingleQuestionBatchEval(question_label=lbl, max_marks=5.0, awarded_marks=4.0, improvement_feedback="", confidence=0.9)
+            for lbl in labels
+        ]
+        meta = LLMExecutionMetadata(
+            primary_model="primary", fallback_model="fallback", model_used="primary",
+            fallback_activated=False, fallback_reason=None, attempts=1, duration_seconds=0.1, status="success",
+        )
+        return BatchEvaluationOutput(evaluations=items), meta
+
+    mock_llm = MagicMock()
+    mock_llm.generate_json_with_metadata.side_effect = fake_gen
+    svc = EvaluationService(storage=storage, vector_store=vstore, llm_provider=mock_llm, batch_size=5, max_workers=1)
+
+    with pytest.raises(RuntimeError, match="Evaluation failed across both primary and fallback models"):
+        svc.evaluate_answer_sheet(db=db, sheet=sheet, default_max_marks=5.0)
+
+    db.refresh(sheet)
+    assert sheet.status == "extracted"
+    assert sheet.is_published is False
+    partial_rows = db.query(Evaluation).filter(Evaluation.answer_sheet_id == 1).all()
+    assert len(partial_rows) == 5
+
+    # Now retry evaluation after provider recovers -> reuses the 5 saved questions, grades only remaining 5
+    fail_second_batch["flag"] = False
+    seen_labels_per_call.clear()
+    updated = svc.evaluate_answer_sheet(db=db, sheet=sheet, default_max_marks=5.0)
+
+    assert updated.status == "evaluated"
+    assert len(seen_labels_per_call) == 1
+    assert seen_labels_per_call[0] == ["6", "7", "8", "9", "10"]
+    final_rows = db.query(Evaluation).filter(Evaluation.answer_sheet_id == 1).all()
+    assert len(final_rows) == 10
+    assert {r.question_number for r in final_rows} == {str(i) for i in range(1, 11)}
+    db.close()
+
+
+def test_concurrent_multiple_sheets_and_sanitized_route_error(sheet_api_env, tmp_path):
+    """Verify multiple distinct sheets evaluate concurrently without interference and route sanitizes raw provider errors."""
+    from concurrent.futures import ThreadPoolExecutor
+    import re
+    from sqlalchemy import create_engine
+    from sqlalchemy.dialects.postgresql import JSONB
+    from sqlalchemy.ext.compiler import compiles
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.database import Base
+    from app.models import Basket, Evaluation, User
+
+    client, fake_db, vstore, mock_llm, mock_extraction = sheet_api_env
+    headers = {"Authorization": f"Bearer {create_access_token(1, 'teacher', 'prof@college.edu')}"}
+
+    up = client.post(
+        "/api/baskets/10/sheets",
+        data={"student_email": "rahul@college.edu", "roll_number": "CS099"},
+        files={"file": ("rahul.pdf", _make_sample_pdf_bytes(), "application/pdf")},
+        headers=headers,
+    )
+    assert up.status_code == 201
+    sid = up.json()["id"]
+
+    # Route returns sanitized user-friendly 502 error on both-model failure & does NOT mark sheet evaluated
+    mock_llm.generate_json_with_metadata.side_effect = RuntimeError(
+        "Evaluation failed across both primary and fallback models. Primary ('nvidia/nemotron-3.5-lightning:free'): Request timed out. | Fallback ('gemini-3.5-flash-lite'): 503 UNAVAILABLE."
+    )
+    fail_resp = client.post(f"/api/sheets/{sid}/evaluate", headers=headers)
+    assert fail_resp.status_code == 502
+    assert "temporarily unavailable" in fail_resp.json()["detail"].lower()
+    assert "nvidia/" not in fail_resp.json()["detail"]
+
+    sheet_row = client.get(f"/api/sheets/{sid}", headers=headers).json()
+    assert sheet_row["status"] == "extracted"
+    assert sheet_row["is_published"] is False
+    assert client.post(f"/api/sheets/{sid}/publish", headers=headers).status_code == 400
+
+    # Concurrent multi-sheet evaluation across 2 separate DB connections (mirroring real Postgres pool)
+    @compiles(JSONB, "sqlite")
+    def _compile_jsonb_c(element, compiler, **kw):
+        return "JSON"
+
+    conc_db_path = tmp_path / "conc_eval.db"
+    eng = create_engine(f"sqlite:///{conc_db_path}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=eng)
+    LocalSess = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+    s0 = LocalSess()
+    s0.add(User(id=1, email="t@c.edu", name="T", hashed_password="x", role="teacher"))
+    s0.add(Basket(id=1, name="E", subject="S", created_by=1))
+    for i in (1, 2):
+        s0.add(
+            AnswerSheet(
+                id=i,
+                basket_id=1,
+                pdf_path=f"s{i}.pdf",
+                extracted_data={
+                    "student_metadata": {"total_pages_processed": 1},
+                    "answers": [{"question_number": "1", "page_numbers": [1], "content_blocks": [{"type": "text", "text": f"Ans {i}"}]}],
+                },
+                status="extracted",
+            )
+        )
+    s0.commit()
+    s0.close()
+
+    storage = LocalStorageProvider(base_dir=tmp_path / "conc_storage")
+    conc_vstore = VectorStore(chroma_dir=tmp_path / "conc_chroma", embedding_provider=FakeEmbeddingProvider())
+    conc_vstore.add_chunks(
+        VectorStore.COLLECTION_REFERENCE_CHUNKS,
+        chunks=["Question 1 [Max Marks: 5]\nAnswer"],
+        metadatas=[{"basket_id": 1, "doc_id": "r1", "doc_type": "marking_scheme_answer_key", "question_no": "1", "sub_question": "", "max_marks": 5.0}],
+    )
+
+    def conc_gen(prompt, schema, system_prompt="", **kwargs):
+        labels = re.findall(r"### Question Label: `([^`]+)`", prompt)
+        items = [SingleQuestionBatchEval(question_label=lbl, max_marks=5.0, awarded_marks=4.5, improvement_feedback="", confidence=0.95) for lbl in labels]
+        meta = LLMExecutionMetadata(primary_model="p", fallback_model="f", model_used="p", fallback_activated=False, fallback_reason=None, attempts=1, duration_seconds=0.05, status="success")
+        return BatchEvaluationOutput(evaluations=items), meta
+
+    conc_llm = MagicMock()
+    conc_llm.generate_json_with_metadata.side_effect = conc_gen
+    conc_svc = EvaluationService(storage=storage, vector_store=conc_vstore, llm_provider=conc_llm)
+
+    def eval_one(sh_id: int):
+        sdb = LocalSess()
+        try:
+            sh = sdb.query(AnswerSheet).filter(AnswerSheet.id == sh_id).first()
+            res = conc_svc.evaluate_answer_sheet(sdb, sh, default_max_marks=5.0)
+            return res.status, len(res.evaluations)
+        finally:
+            sdb.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(eval_one, [1, 2]))
+    assert results == [("evaluated", 1), ("evaluated", 1)]
+
+
+def test_digitize_sheet_stream_sse_and_incremental_json_parser(sheet_api_env):
+    """Verify incremental Gemini answer parser and /api/sheets/{id}/digitize/stream SSE endpoint."""
+    import json as json_mod
+    from app.services.gemini_service import _IncrementalAnswersParser
+
+    # 1. Incremental scanner yields each answer object as chunks stream across arbitrary splits
+    parser = _IncrementalAnswersParser()
+    sample_json = json_mod.dumps({
+        "student_metadata": {"name": "Amjed", "roll_number": "2", "total_pages_processed": 2},
+        "answers": [
+            {"question_number": "1", "page_numbers": [1], "content_blocks": [{"type": "text", "text": "List is mutable {example}."}]},
+            {"question_number": "2", "page_numbers": [2], "content_blocks": [{"type": "text", "text": "Tuple is immutable."}]},
+        ],
+    })
+    parsed_answers = []
+    for i in range(0, len(sample_json), 17):
+        parsed_answers.extend(parser.feed(sample_json[i : i + 17]))
+    assert [a.question_number for a in parsed_answers] == ["1", "2"]
+
+    # 2. Live SSE /digitize/stream endpoint emits digitization_started -> digitized_question* -> done
+    client, fake_db, vstore, mock_llm, mock_extraction = sheet_api_env
+    headers = {"Authorization": f"Bearer {create_access_token(1, 'teacher', 'prof@college.edu')}"}
+
+    up = client.post(
+        "/api/baskets/10/sheets",
+        data={"student_email": "rahul@college.edu", "roll_number": "CS105"},
+        files={"file": ("rahul_stream.pdf", _make_sample_pdf_bytes(), "application/pdf")},
+        headers=headers,
+    )
+    assert up.status_code == 201
+    sid = up.json()["id"]
+
+    resp = client.post(f"/api/sheets/{sid}/digitize/stream", headers=headers)
+    assert resp.status_code == 200
+    assert "text/event-stream" in resp.headers.get("content-type", "")
+
+    events = []
+    for raw_line in resp.text.splitlines():
+        if raw_line.startswith("data:"):
+            events.append(json_mod.loads(raw_line[5:].strip()))
+
+    ev_types = [e["event"] for e in events]
+    assert ev_types[0] == "digitization_started"
+    assert "digitized_question" in ev_types
+    assert ev_types[-1] == "done"
+
+    dq_events = [e for e in events if e["event"] == "digitized_question"]
+    assert len(dq_events) >= 2
+    assert dq_events[0]["question_number"]
+    assert isinstance(dq_events[0]["content_blocks"], list)
+    assert events[-1]["status"] == "extracted"
+    assert events[-1]["sheet"]["status"] == "extracted"
+    assert len(events[-1]["sheet"]["extracted_data"]["answers"]) >= 2
+
+
+def test_upload_sheet_persists_pdf_url_and_remote_fallback(sheet_api_env):
+    """Verify pdf_url is stored/returned and PDFService.read_pdf_with_fallback reads from pdf_url when local file is absent."""
+    client, fake_db, _, _, _ = sheet_api_env
+    headers = {"Authorization": f"Bearer {create_access_token(1, 'teacher', 'prof@college.edu')}"}
+
+    sample_url = "https://example.supabase.co/storage/v1/object/public/answer-sheets/exams/10/170000_rahul.pdf"
+    up = client.post(
+        "/api/baskets/10/sheets",
+        data={
+            "student_email": "rahul@college.edu",
+            "roll_number": "CS109",
+            "pdf_url": sample_url,
+        },
+        files={"file": ("rahul_remote.pdf", _make_sample_pdf_bytes(), "application/pdf")},
+        headers=headers,
+    )
+    assert up.status_code == 201
+    created = up.json()
+    assert created["pdf_url"] == sample_url
+    sid = created["id"]
+
+    # Detail endpoint exposes pdf_url
+    detail = client.get(f"/api/sheets/{sid}", headers=headers)
+    assert detail.status_code == 200
+    assert detail.json()["pdf_url"] == sample_url
+
+    # Invalid pdf_url scheme is rejected cleanly
+    bad_up = client.post(
+        "/api/baskets/10/sheets",
+        data={"student_email": "rahul@college.edu", "pdf_url": "javascript:alert(1)"},
+        files={"file": ("bad.pdf", _make_sample_pdf_bytes(), "application/pdf")},
+        headers=headers,
+    )
+    assert bad_up.status_code == 400
+
+    # Delete local disk copy and verify cross-machine remote fallback via mocked httpx.get
+    sheet_obj = fake_db.query(AnswerSheet).filter(AnswerSheet.id == sid).first()
+    route_eval_service.storage.delete_file(sheet_obj.pdf_path)
+
+    remote_bytes = _make_sample_pdf_bytes()
+    fake_resp = MagicMock(status_code=200, content=remote_bytes)
+    with patch("app.services.pdf_service.httpx.get", return_value=fake_resp) as mock_get:
+        pdf_res = client.get(f"/api/sheets/{sid}/pdf", headers=headers)
+        assert pdf_res.status_code == 200
+        assert pdf_res.content == remote_bytes
+        mock_get.assert_called_once()
+
+        png_res = client.get(f"/api/sheets/{sid}/pages/1", headers=headers)
+        assert png_res.status_code == 200
+        assert png_res.headers["content-type"] == "image/png"
+
+

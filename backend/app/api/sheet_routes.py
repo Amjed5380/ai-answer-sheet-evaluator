@@ -48,8 +48,10 @@ def _get_owned_sheet(db: Session, sheet_id: int, teacher: User) -> AnswerSheet:
 
 def _to_sheet_summary(sheet: AnswerSheet) -> AnswerSheetSummaryResponse:
     evals = sheet.evaluations or []
+    basket = getattr(sheet, "basket", None)
+    qp_struct = getattr(basket, "question_paper_structure", None) if basket is not None else None
     total_awarded, total_max, official_total, rubric_warnings, has_overrides = compute_sheet_totals(
-        evals
+        evals, qp_structure=qp_struct
     )
 
     return AnswerSheetSummaryResponse(
@@ -59,6 +61,7 @@ def _to_sheet_summary(sheet: AnswerSheet) -> AnswerSheetSummaryResponse:
         student_name=sheet.student_name,
         roll_number=sheet.roll_number,
         pdf_path=sheet.pdf_path,
+        pdf_url=getattr(sheet, "pdf_url", None),
         status=sheet.status,
         is_published=bool(getattr(sheet, "is_published", False)),
         published_at=getattr(sheet, "published_at", None),
@@ -116,6 +119,7 @@ async def upload_answer_sheet(
     student_email: Optional[str] = Form(default=None),
     student_name: Optional[str] = Form(default=None),
     roll_number: Optional[str] = Form(default=None),
+    pdf_url: Optional[str] = Form(default=None),
     db: Session = Depends(get_db),
     teacher: User = Depends(require_teacher),
 ):
@@ -140,6 +144,7 @@ async def upload_answer_sheet(
             student_email=student_email,
             student_name=student_name,
             roll_number=roll_number,
+            pdf_url=pdf_url,
         )
     except (PDFValidationError, ValueError) as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
@@ -190,7 +195,9 @@ def get_sheet_pdf(
     """Stream the stored answer sheet PDF for authenticated teacher preview."""
     sheet = _get_owned_sheet(db, sheet_id, teacher)
     try:
-        pdf_bytes = evaluation_service.storage.read_file(sheet.pdf_path)
+        pdf_bytes = PDFService.read_pdf_with_fallback(
+            evaluation_service.storage, sheet.pdf_path, getattr(sheet, "pdf_url", None)
+        )
     except FileNotFoundError:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -212,7 +219,9 @@ def render_sheet_page_png(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="page_number must be >= 1.")
     sheet = _get_owned_sheet(db, sheet_id, teacher)
     try:
-        pdf_bytes = evaluation_service.storage.read_file(sheet.pdf_path)
+        pdf_bytes = PDFService.read_pdf_with_fallback(
+            evaluation_service.storage, sheet.pdf_path, getattr(sheet, "pdf_url", None)
+        )
     except FileNotFoundError:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stored PDF file could not be found.")
     try:
@@ -261,14 +270,78 @@ def digitize_sheet(
     return _to_sheet_detail(updated)
 
 
+@router.post("/sheets/{sheet_id}/digitize/stream")
+def digitize_sheet_stream(
+    sheet_id: int,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_teacher),
+):
+    """
+    Stream live question-by-question extracted answers over Server-Sent Events (`text/event-stream`)
+    while Gemini digitizes the uploaded answer sheet PDF, ending with a `done` event containing the full sheet.
+    """
+    sheet = _get_owned_sheet(db, sheet_id, teacher)
+    _require_ready_references(db, sheet.basket_id, "digitization")
+
+    def event_stream():
+        try:
+            for ev in evaluation_service.digitize_answer_sheet_stream(db=db, sheet=sheet):
+                if ev.get("event") == "digitization_completed":
+                    payload = {
+                        "event": "done",
+                        "sheet_id": ev["sheet_id"],
+                        "status": ev["status"],
+                        "total_questions": ev.get("total_questions", 0),
+                        "message": ev.get("message", "Digitization complete."),
+                        "sheet": _to_sheet_detail(ev["sheet"]).model_dump(mode="json"),
+                    }
+                else:
+                    payload = ev
+                yield f"data: {json.dumps(payload, default=str)}\n\n"
+        except Exception as e:
+            err_text = str(e)
+            logger.error(f"Streaming digitization failed for sheet={sheet_id}: {err_text}")
+            err_payload = {
+                "event": "digitization_failed",
+                "message": (
+                    err_text
+                    if isinstance(e, GeminiExtractionError)
+                    else "Digitization failed. Please check Gemini API configuration and try again."
+                ),
+            }
+            yield f"data: {json.dumps(err_payload)}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 def _format_evaluation_error_detail(err_text: str) -> str:
-    if "429" in err_text or "rate limit" in err_text.lower() or "rate-limited" in err_text.lower():
+    """Return a clear, user-friendly evaluation error message without exposing raw provider dumps."""
+    low = (err_text or "").lower()
+    if "429" in low or "rate limit" in low or "rate-limited" in low:
         return (
-            "Upstream AI rate limit (HTTP 429): both primary and fallback models are temporarily busy. "
-            "Wait ~30 seconds or set LLM_FALLBACK_MODEL in .env to a different provider "
-            "(e.g. google/gemma-4-31b-it:free)."
+            "AI provider rate limit reached (HTTP 429). Please wait a few seconds and retry evaluation."
         )
-    return f"AI evaluation failed: {err_text[:240]}"
+    if "503" in low or "unavailable" in low or "overloaded" in low:
+        return (
+            "AI provider is temporarily unavailable. Please wait a moment and retry evaluation."
+        )
+    if "timed out" in low or "timeout" in low or "apitimeouterror" in low:
+        return (
+            "Primary model took longer than expected and the fallback model could not finish in time. Evaluation failed — please retry."
+        )
+    if "401" in low or "403" in low or "api key" in low or "unauthorized" in low:
+        return (
+            "AI provider authentication or permission error. Please verify backend API configuration."
+        )
+    return "Evaluation failed across primary and fallback AI models. Please retry evaluation."
 
 
 @router.post("/sheets/{sheet_id}/evaluate", response_model=AnswerSheetDetailResponse)
@@ -336,10 +409,12 @@ def evaluate_sheet_stream(
                     }
                 elif ev_type == "evaluation_failed":
                     raw_err = ev.get("error") or ev.get("message") or "Evaluation failed."
+                    safe_msg = _format_evaluation_error_detail(raw_err)
                     payload = {
                         **ev,
                         "event": "evaluation_failed",
-                        "message": _format_evaluation_error_detail(raw_err),
+                        "error": safe_msg,
+                        "message": safe_msg,
                     }
                 else:
                     payload = ev

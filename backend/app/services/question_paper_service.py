@@ -303,11 +303,14 @@ def render_question_paper_text(qp: QuestionPaperStructure) -> str:
     return "\n".join(lines).strip()
 
 
-def format_question_paper_context(qp_dict: Optional[Dict[str, Any]]) -> Optional[str]:
+def format_question_paper_context(
+    qp_dict: Optional[Dict[str, Any]],
+    scheme_chunks: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[str]:
     """
-    Build the authoritative Question Paper context block injected into Step 3
-    (Gemini student answer sheet digitization) so Gemini maps subparts accurately
-    and never invents non-existent independent questions.
+    Build the authoritative Question Paper (& optional Marking Scheme) context block injected into
+    Gemini student answer sheet digitization so Gemini maps answers strictly to canonical leaf
+    question IDs (`Q1`..`Q9`, `10(a)`, `10(b)`) and never emits parent IDs over leaf sub-questions.
     """
     if not qp_dict or not isinstance(qp_dict, dict):
         return None
@@ -315,30 +318,78 @@ def format_question_paper_context(qp_dict: Optional[Dict[str, Any]]) -> Optional
     if not questions:
         return None
 
+    # Optional index of marking scheme excerpts keyed by canonical (question_no, sub_question)
+    scheme_by_key: Dict[Tuple[str, str], Tuple[float, str]] = {}
+    for ch in scheme_chunks or []:
+        meta = ch.get("metadata") or {}
+        if str(meta.get("doc_type") or meta.get("type") or "") not in (
+            "marking_scheme_answer_key",
+            "marking_scheme",
+            "answer_key",
+        ):
+            continue
+        q_no = str(meta.get("question_no") or "").strip()
+        sub_q = str(meta.get("sub_question") or "").strip().lower()
+        if not q_no or q_no == "general":
+            continue
+        snippet = (ch.get("text") or "").strip().replace("\n", " ")[:140]
+        m_val = float(meta.get("max_marks") or 0.0)
+        if (q_no, sub_q) not in scheme_by_key:
+            scheme_by_key[(q_no, sub_q)] = (m_val, snippet)
+
+    canonical_leaf_labels: List[str] = []
+    for q in questions:
+        q_no = str(q.get("question_number") or "").strip()
+        if not q_no:
+            continue
+        subs = q.get("sub_questions") or []
+        if subs:
+            for sub in subs:
+                s_code = str(sub.get("sub_question") or "").strip().lower()
+                s_lbl = sub.get("label") or format_q_label(q_no, s_code)
+                canonical_leaf_labels.append(s_lbl)
+        else:
+            canonical_leaf_labels.append(q_no)
+
     total = qp_dict.get("total_max_marks")
     lines: List[str] = [
-        "AUTHORITATIVE OFFICIAL QUESTION PAPER STRUCTURE (USE STRICTLY FOR QUESTION MAPPING):",
+        "AUTHORITATIVE OFFICIAL QUESTION PAPER STRUCTURE & MARKING SCHEME HIERARCHY (USE STRICTLY FOR LEAF MAPPING):",
         f"Exam Maximum Marks: {total}",
+        f"CANONICAL LEAF QUESTION IDs: {', '.join(canonical_leaf_labels)}",
         "MANDATORY MAPPING RULES:",
-        "- Associate every student answer strictly to one of the exact valid question labels listed below.",
-        "- Do NOT promote subparts (like 'a)', 'b)', 'i)') into independent main questions when they belong under a parent question.",
+        "- Map every student answer STRICTLY to one of the CANONICAL LEAF QUESTION IDs listed above.",
+        "- When a question has Sub-questions (e.g. `10(a)`, `10(b)`), emit separate answer entries using ONLY those exact leaf sub-question IDs (`10(a)`, `10(b)`). NEVER output parent `10` alongside or instead of its leaf sub-questions.",
+        "- When a main question has NO Sub-questions listed underneath it, keep all parts of that answer under that single parent question ID (do NOT split into independent extra questions).",
         "- NEVER invent question numbers not present in this Question Paper.",
-        "- If a student writes answers out of order, map each answer back to its true question number from this list.",
-        "- If a student's written text does not clearly correspond to any question below, set `question_number` to `'unmapped'` and note the ambiguity in `legibility_notes`.",
+        "- If a student writes answers out of order, map each answer back to its true canonical leaf ID.",
+        "- If a student's written text does not clearly correspond to any canonical ID below, set `question_number` to `'unmapped'` and note the ambiguity in `legibility_notes`.",
         "",
-        "VALID QUESTIONS & SUB-QUESTIONS:",
+        "VALID QUESTIONS, SUB-QUESTIONS & INDIVIDUAL MAX MARKS:",
     ]
     for q in questions:
         q_no = str(q.get("question_number") or "")
         q_marks = q.get("max_marks")
         q_text = (q.get("question_text") or "").strip().replace("\n", " ")[:180]
         choice_tag = f" [Choice Group: {q['choice_group_id']}]" if q.get("choice_group_id") else ""
-        lines.append(f"- Question `{q_no}` (Max Marks: {q_marks}){choice_tag}: {q_text}")
-        for sub in q.get("sub_questions") or []:
-            s_lbl = sub.get("label") or format_q_label(q_no, sub.get("sub_question", ""))
-            s_marks = sub.get("max_marks")
-            s_text = (sub.get("question_text") or "").strip().replace("\n", " ")[:150]
-            lines.append(f"  - Sub-question `{s_lbl}` (Max Marks: {s_marks}): {s_text}")
+        subs = q.get("sub_questions") or []
+        if subs:
+            lines.append(f"- Parent Question `{q_no}` (Total {q_marks} marks across leaf sub-questions; emit leaf IDs below){choice_tag}: {q_text}")
+            for sub in subs:
+                s_code = str(sub.get("sub_question") or "").strip().lower()
+                s_lbl = sub.get("label") or format_q_label(q_no, s_code)
+                s_marks = sub.get("max_marks")
+                s_text = (sub.get("question_text") or "").strip().replace("\n", " ")[:150]
+                sch_hint = ""
+                if (q_no, s_code) in scheme_by_key and scheme_by_key[(q_no, s_code)][1]:
+                    sch_hint = f" | Scheme: {scheme_by_key[(q_no, s_code)][1]}"
+                elif (q_no, "") in scheme_by_key and scheme_by_key[(q_no, "")][1]:
+                    sch_hint = f" | Parent Scheme Context: {scheme_by_key[(q_no, '')][1]}"
+                lines.append(f"  - Leaf ID `{s_lbl}` (Max Marks: {s_marks}): {s_text}{sch_hint}")
+        else:
+            sch_hint = ""
+            if (q_no, "") in scheme_by_key and scheme_by_key[(q_no, "")][1]:
+                sch_hint = f" | Scheme: {scheme_by_key[(q_no, '')][1]}"
+            lines.append(f"- Leaf ID `{q_no}` (Max Marks: {q_marks}){choice_tag}: {q_text}{sch_hint}")
 
     for grp in qp_dict.get("internal_choice_groups") or []:
         lines.append(
@@ -373,6 +424,9 @@ def build_authoritative_question_map(
         choice_gid = q.get("choice_group_id")
 
         if subs:
+            parsed_subs: List[Tuple[str, Dict[str, Any], float]] = []
+            pos_sum = 0.0
+            zero_count = 0
             for sub in subs:
                 s_code = str(sub.get("sub_question") or "").strip().lower()
                 if not s_code and sub.get("label"):
@@ -380,9 +434,23 @@ def build_authoritative_question_map(
                 if not s_code:
                     continue
                 s_max = float(sub.get("max_marks") or 0.0)
+                if s_max > 0.0:
+                    pos_sum += s_max
+                else:
+                    zero_count += 1
+                parsed_subs.append((s_code, sub, s_max))
+
+            even_fallback = (
+                round(max(0.0, q_max - pos_sum) / zero_count, 2)
+                if zero_count > 0 and q_max > pos_sum
+                else (round(q_max / max(1, len(parsed_subs)), 2) if q_max > 0 else 0.0)
+            )
+            for s_code, sub, s_max in parsed_subs:
+                leaf_max = s_max if s_max > 0.0 else even_fallback
                 auth_map[(q_no, s_code)] = {
-                    "max_marks": s_max if s_max > 0 else q_max,
+                    "max_marks": leaf_max,
                     "question_text": (sub.get("question_text") or q_text).strip(),
+                    "parent_question_text": q_text,
                     "choice_group_id": sub.get("choice_group_id") or choice_gid,
                     "is_compulsory": bool(q.get("is_compulsory", True)),
                     "parent_max_marks": q_max,
@@ -391,6 +459,7 @@ def build_authoritative_question_map(
             auth_map[(q_no, "")] = {
                 "max_marks": q_max,
                 "question_text": q_text,
+                "parent_question_text": q_text,
                 "choice_group_id": choice_gid,
                 "is_compulsory": bool(q.get("is_compulsory", True)),
                 "parent_max_marks": q_max,

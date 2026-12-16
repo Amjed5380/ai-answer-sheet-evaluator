@@ -553,3 +553,57 @@ def test_supabase_google_onboarding_teacher_guard_and_account_linking(auth_clien
         assert client.post("/api/auth/supabase", json={"access_token": "tok_1234567890"}).status_code == 403
     with patch("app.api.auth_routes.verify_supabase_access_token", side_effect=jwt.ExpiredSignatureError("expired")):
         assert client.post("/api/auth/supabase", json={"access_token": "tok_1234567890"}).status_code == 401
+    with patch("app.api.auth_routes.verify_supabase_access_token", side_effect=jwt.ImmatureSignatureError("The token is not yet valid (iat)")):
+        skew_resp = client.post("/api/auth/supabase", json={"access_token": "tok_1234567890"})
+        assert skew_resp.status_code == 401
+        assert "sync your device" in skew_resp.json()["detail"].lower()
+
+
+def test_supabase_jwt_clock_skew_leeway(monkeypatch):
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_key = private_key.public_key()
+    monkeypatch.setattr(settings, "SUPABASE_URL", "https://demo-proj.supabase.co")
+    monkeypatch.setattr(settings, "JWT_CLOCK_LEEWAY_SECONDS", 60)
+
+    now = datetime.now(timezone.utc)
+    # Token issued 25s in the future (within 60s leeway) -> MUST succeed
+    skew_ok_token = jwt.encode(
+        {
+            "sub": "sb-uid-skew-ok",
+            "email": "skewok@gmail.com",
+            "iss": "https://demo-proj.supabase.co/auth/v1",
+            "aud": "authenticated",
+            "iat": now + timedelta(seconds=25),
+            "exp": now + timedelta(minutes=10),
+            "app_metadata": {"provider": "email"},
+            "user_metadata": {"email_verified": True},
+        },
+        private_key,
+        algorithm="RS256",
+        headers={"kid": "kid-1"},
+    )
+    # Token issued 120s in the future (beyond 60s leeway) -> MUST raise ImmatureSignatureError
+    skew_bad_token = jwt.encode(
+        {
+            "sub": "sb-uid-skew-bad",
+            "email": "skewbad@gmail.com",
+            "iss": "https://demo-proj.supabase.co/auth/v1",
+            "aud": "authenticated",
+            "iat": now + timedelta(seconds=120),
+            "exp": now + timedelta(minutes=10),
+            "app_metadata": {"provider": "email"},
+            "user_metadata": {"email_verified": True},
+        },
+        private_key,
+        algorithm="RS256",
+        headers={"kid": "kid-1"},
+    )
+
+    fake_jwk_client = MagicMock()
+    fake_jwk_client.get_signing_key_from_jwt.return_value = MagicMock(key=public_key)
+
+    with patch("app.services.auth_service._get_supabase_jwk_client", return_value=fake_jwk_client):
+        claims = verify_supabase_access_token(skew_ok_token)
+        assert claims["email"] == "skewok@gmail.com"
+        with pytest.raises(jwt.ImmatureSignatureError):
+            verify_supabase_access_token(skew_bad_token)

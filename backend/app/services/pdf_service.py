@@ -1,6 +1,7 @@
 import io
 from pathlib import Path
 from typing import Dict, Any, Optional, List
+import httpx
 import pymupdf
 import pypdf
 from app.config import settings
@@ -98,3 +99,31 @@ class PDFService:
             return pix.tobytes("png")
         finally:
             doc.close()
+
+    @staticmethod
+    def read_pdf_with_fallback(
+        storage: Any,
+        pdf_path: Optional[str],
+        pdf_url: Optional[str] = None,
+    ) -> bytes:
+        """Read PDF bytes from local StorageProvider first, falling back to remote pdf_url."""
+        if pdf_path:
+            try:
+                return storage.read_file(pdf_path)
+            except FileNotFoundError:
+                if not pdf_url:
+                    raise
+
+        clean_url = (pdf_url or "").strip()
+        if clean_url.startswith(("http://", "https://")):
+            try:
+                response = httpx.get(clean_url, timeout=20.0, follow_redirects=True)
+                if response.status_code == 200 and response.content:
+                    return response.content
+                logger.warning(
+                    f"Remote PDF fallback HTTP {response.status_code} for url={clean_url[:120]}"
+                )
+            except Exception as exc:
+                logger.warning(f"Remote PDF fallback failed for url={clean_url[:120]}: {exc}")
+
+        raise FileNotFoundError("Stored PDF file could not be loaded locally or from pdf_url.")

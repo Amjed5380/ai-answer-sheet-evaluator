@@ -15,8 +15,11 @@ import {
   Wrench,
 } from 'lucide-react';
 import JSONViewer from '../components/JSONViewer';
+import PDFViewer from '../components/PDFViewer';
 import QuestionCard from '../components/QuestionCard';
 import {
+  downloadAnswerSheetPdf,
+  fetchSheetPdfBlob,
   fetchSheetPdfBlobUrl,
   getCachedApiData,
   getSheetDetail,
@@ -73,9 +76,12 @@ export default function SheetResultView({ sheetId, onBack }) {
   const [overrideFeedback, setOverrideFeedback] = useState('');
   const [savingOverride, setSavingOverride] = useState(false);
 
-  const { jobs, startEvaluation } = useEvaluationStore();
+  const { jobs, startEvaluation, startDigitization } = useEvaluationStore();
   const activeJob = jobs[sheetId];
   const reEvaluating = Boolean(activeJob?.isEvaluating);
+  const isDigitizing = Boolean(activeJob?.isDigitizing);
+  const digitizingLabel = activeJob?.digitizingLabel || '';
+  const liveAnswers = activeJob?.liveAnswers || [];
   const lifecyclePhase = activeJob?.lifecyclePhase || 'waiting';
   const streamStage = activeJob?.stage || '';
   const streamModel = activeJob?.model || '';
@@ -95,31 +101,29 @@ export default function SheetResultView({ sheetId, onBack }) {
       if (!cached) setLoading(true);
       setError('');
 
-      const detailPromise = getSheetDetail(sheetId)
-        .then((data) => {
-          if (active) setSheet(data);
-        })
-        .catch((err) => {
-          if (active && !cached) setError(err.message || 'Failed to load sheet results.');
-        })
-        .finally(() => {
-          if (active) setLoading(false);
-        });
+      let detailData = cached || null;
+      try {
+        detailData = await getSheetDetail(sheetId);
+        if (active) setSheet(detailData);
+      } catch (err) {
+        if (active && !cached) setError(err.message || 'Failed to load sheet results.');
+      } finally {
+        if (active) setLoading(false);
+      }
 
-      const pdfPromise = fetchSheetPdfBlobUrl(sheetId)
-        .then((url) => {
+      if (active && !detailData?.pdf_url) {
+        try {
+          const url = await fetchSheetPdfBlobUrl(sheetId);
           if (!active) {
             if (url) URL.revokeObjectURL(url);
             return;
           }
           createdUrl = url;
           setPdfBlobUrl(url);
-        })
-        .catch(() => {
+        } catch {
           // PDF preview optional; keep detail view responsive
-        });
-
-      await Promise.all([detailPromise, pdfPromise]);
+        }
+      }
     }
 
     load();
@@ -129,13 +133,39 @@ export default function SheetResultView({ sheetId, onBack }) {
     };
   }, [sheetId]);
 
+  const activePdfUrl = sheet?.pdf_url || pdfBlobUrl;
+
+  const handleDownloadPdf = async () => {
+    try {
+      await downloadAnswerSheetPdf({
+        pdfUrl: sheet?.pdf_url,
+        filename: `answer_sheet_${sheetId}.pdf`,
+        fetchFallbackBlob: () => fetchSheetPdfBlob(sheetId),
+      });
+    } catch (err) {
+      setError(err.message || 'Failed to download answer sheet PDF.');
+    }
+  };
+
   useEffect(() => {
-    if (activeJob?.status === 'completed' && activeJob.updatedSheet) {
+    if ((activeJob?.status === 'completed' || activeJob?.status === 'extracted') && activeJob.updatedSheet) {
       setSheet(activeJob.updatedSheet);
     } else if (activeJob?.status === 'error' && activeJob.error) {
       setError(activeJob.error);
     }
   }, [activeJob?.status, activeJob?.updatedSheet, activeJob?.error]);
+
+  const handleDigitize = async () => {
+    if (isDigitizing || reEvaluating) return;
+    setError('');
+    setLeftTab('digitized');
+    try {
+      const updated = await startDigitization(sheetId);
+      if (updated) setSheet(updated);
+    } catch (err) {
+      setError(err.message || 'Digitization failed.');
+    }
+  };
 
   const handleReEvaluate = async () => {
     if (reEvaluating) return;
@@ -219,7 +249,10 @@ export default function SheetResultView({ sheetId, onBack }) {
     sheet.total_max_marks > 0
       ? Math.round((sheet.total_awarded_marks / sheet.total_max_marks) * 100)
       : 0;
-  const answers = sheet.extracted_data?.answers || [];
+  const answers =
+    (isDigitizing || (reEvaluating && liveAnswers.length > 0)) && liveAnswers.length > 0
+      ? liveAnswers
+      : sheet.extracted_data?.answers || [];
   const evaluations = sheet.evaluations || [];
   const rubricWarnings = sheet.rubric_warnings || [];
   const phaseBadge = LIFECYCLE_BADGES[lifecyclePhase] || LIFECYCLE_BADGES.waiting;
@@ -229,9 +262,20 @@ export default function SheetResultView({ sheetId, onBack }) {
   return (
     <div className="w-full px-4 py-6 sm:px-6 lg:px-8">
       {error && (
-        <div className="mb-4 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
-          <AlertCircle className="h-4 w-4 shrink-0" />
-          <span>{error}</span>
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>{error}</span>
+          </div>
+          <button
+            type="button"
+            disabled={reEvaluating}
+            onClick={handleReEvaluate}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#800020] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#66001a] disabled:opacity-60"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Retry Evaluation
+          </button>
         </div>
       )}
 
@@ -251,8 +295,17 @@ export default function SheetResultView({ sheetId, onBack }) {
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <div className="flex items-center gap-2">
-              <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold capitalize text-emerald-700">
-                {reEvaluating ? 'evaluating' : sheet.status}
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold capitalize ${
+                  isDigitizing
+                    ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                    : reEvaluating
+                    ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                    : 'bg-emerald-50 text-emerald-700'
+                }`}
+              >
+                {(isDigitizing || reEvaluating) && <Loader2 className="h-3 w-3 animate-spin" />}
+                {isDigitizing ? 'Processing' : reEvaluating ? 'evaluating' : sheet.status}
               </span>
               <span className="font-mono text-xs text-slate-400">Sheet #{sheet.id}</span>
               {sheet.official_total_marks != null && (
@@ -284,7 +337,21 @@ export default function SheetResultView({ sheetId, onBack }) {
 
             <button
               type="button"
-              disabled={reEvaluating}
+              disabled={isDigitizing || reEvaluating}
+              onClick={handleDigitize}
+              className="inline-flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-60"
+            >
+              {isDigitizing ? (
+                <Loader2 className="h-4 w-4 animate-spin text-amber-700" />
+              ) : (
+                <Sparkles className="h-4 w-4" />
+              )}
+              {isDigitizing ? 'Digitizing...' : sheet.extracted_data ? 'Re-digitize' : 'Digitize'}
+            </button>
+
+            <button
+              type="button"
+              disabled={reEvaluating || isDigitizing}
               onClick={handleReEvaluate}
               className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
             >
@@ -314,26 +381,67 @@ export default function SheetResultView({ sheetId, onBack }) {
           </div>
         </div>
 
-        {/* Question-wise Score Summary Bar */}
-        {evaluations.length > 0 && (
-          <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
-            <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-              Question Summary:
-            </span>
-            {evaluations.map((ev) => (
-              <span
-                key={ev.id}
-                className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-800"
-              >
-                Q{ev.question_number}
-                {ev.sub_question ? `(${ev.sub_question})` : ''}:{' '}
-                <span className="text-[#800020]">
-                  {ev.awarded_marks}/{ev.max_marks}
-                </span>
+        {/* Question-wise Score Summary Bar (rolls up sub-questions cleanly into parent Q) */}
+        {evaluations.length > 0 && (() => {
+          const grouped = [];
+          const byParent = new Map();
+          evaluations.forEach((ev) => {
+            const pNo = String(ev.question_number || '');
+            let entry = byParent.get(pNo);
+            if (!entry) {
+              entry = { question_number: pNo, items: [] };
+              byParent.set(pNo, entry);
+              grouped.push(entry);
+            }
+            entry.items.push(ev);
+          });
+          return (
+            <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
+              <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                Question Summary:
               </span>
-            ))}
-          </div>
-        )}
+              {grouped.map((grp) => {
+                const hasSubs = grp.items.length > 1 || grp.items.some((i) => Boolean(i.sub_question));
+                const rolledAwarded = Math.round(grp.items.reduce((acc, i) => acc + Number(i.awarded_marks || 0), 0) * 100) / 100;
+                const rolledMax = Math.round(grp.items.reduce((acc, i) => acc + Number(i.max_marks || 0), 0) * 100) / 100;
+                if (!hasSubs) {
+                  const ev = grp.items[0];
+                  return (
+                    <span
+                      key={ev.id}
+                      className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-800"
+                    >
+                      Q{ev.question_number}:{' '}
+                      <span className="text-[#800020]">
+                        {ev.awarded_marks}/{ev.max_marks}
+                      </span>
+                    </span>
+                  );
+                }
+                return (
+                  <span
+                    key={`grp-${grp.question_number}`}
+                    className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-800"
+                  >
+                    <span>
+                      Q{grp.question_number}:{' '}
+                      <span className="text-[#800020]">
+                        {rolledAwarded}/{rolledMax}
+                      </span>
+                    </span>
+                    <span className="text-[11px] font-medium text-slate-500">
+                      (
+                      {grp.items
+                        .map((i) => `${i.question_number}(${i.sub_question || ''}): ${i.awarded_marks}/${i.max_marks}`)
+                        .join(', ')}
+                      )
+                    </span>
+                  </span>
+                );
+              })}
+            </div>
+          );
+        })()}
       </div>
 
       {/* Side-by-Side Workspace */}
@@ -341,7 +449,15 @@ export default function SheetResultView({ sheetId, onBack }) {
         {/* LEFT PANE: Digitized Extraction or Original PDF */}
         <div className="flex flex-col rounded-2xl border border-slate-200 bg-white shadow-xs">
           <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
-            <h3 className="text-sm font-bold text-slate-800">Student Submission</h3>
+            <div className="flex items-center gap-2.5">
+              <h3 className="text-sm font-bold text-slate-800">Student Submission</h3>
+              {isDigitizing && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
+                  <span className="h-2 w-2 animate-pulse rounded-full bg-amber-600" />
+                  {digitizingLabel || 'Digitizing...'}
+                </span>
+              )}
+            </div>
             <div className="flex rounded-lg bg-slate-100 p-1">
               <button
                 type="button"
@@ -379,11 +495,18 @@ export default function SheetResultView({ sheetId, onBack }) {
           <div className="max-h-[75vh] overflow-y-auto p-5">
             {leftTab === 'digitized' ? (
               answers.length === 0 ? (
-                <p className="text-sm text-slate-500">No digitized content available yet.</p>
+                isDigitizing ? (
+                  <div className="flex items-center gap-2.5 rounded-xl border border-amber-200 bg-amber-50/70 p-4 text-sm text-amber-900">
+                    <Loader2 className="h-4 w-4 animate-spin text-amber-700" />
+                    <span>{digitizingLabel || 'Extracting handwritten answers question by question...'}</span>
+                  </div>
+                ) : (
+                  <p className="text-sm text-slate-500">No digitized content available yet.</p>
+                )
               ) : (
                 <div className="space-y-4">
                   {answers.map((ans, idx) => (
-                    <QuestionCard key={idx} answer={ans} />
+                    <QuestionCard key={ans.question_number ? `${ans.question_number}-${idx}` : idx} answer={ans} />
                   ))}
                 </div>
               )
@@ -396,12 +519,14 @@ export default function SheetResultView({ sheetId, onBack }) {
               ) : (
                 <p className="text-sm text-slate-500">No JSON extraction available yet.</p>
               )
-            ) : pdfBlobUrl ? (
-              <iframe
-                src={pdfBlobUrl}
-                title="Student Answer Sheet PDF"
-                className="h-[68vh] w-full rounded-xl border border-slate-200"
-              />
+            ) : activePdfUrl ? (
+              <div className="h-[68vh] overflow-hidden rounded-xl border border-slate-200">
+                <PDFViewer
+                  fileUrl={activePdfUrl}
+                  onDownload={handleDownloadPdf}
+                  downloadLabel="Download Answer Sheet"
+                />
+              </div>
             ) : (
               <p className="text-sm text-slate-500">PDF preview unavailable.</p>
             )}

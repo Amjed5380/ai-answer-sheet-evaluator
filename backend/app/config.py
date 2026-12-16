@@ -60,9 +60,10 @@ class Settings(BaseSettings):
     LLM_FALLBACK_MODEL: str = Field(default="")
     LLM_FALLBACK_ENABLED: bool = Field(default=True)
     GEMINI_FALLBACK_ENABLED: bool = Field(default=True)
-    GEMINI_FAST_EVAL_ENABLED: bool = Field(default=True)
-    LLM_TIMEOUT_SECONDS: float = Field(default=20.0)
-    LLM_MAX_RETRIES: int = Field(default=1)
+    GEMINI_FAST_EVAL_ENABLED: bool = Field(default=False)
+    LLM_TIMEOUT_SECONDS: float = Field(default=45.0)
+    LLM_CONNECT_TIMEOUT_SECONDS: float = Field(default=8.0)
+    LLM_MAX_RETRIES: int = Field(default=2)
     CHAT_MODEL: str = Field(default="")
 
     # ---------------------------------------------------------
@@ -71,6 +72,7 @@ class Settings(BaseSettings):
     JWT_SECRET: str = Field(default="demo-secret-key-change-in-production")
     JWT_ALGORITHM: str = Field(default="HS256")
     JWT_EXPIRE_MINUTES: int = Field(default=60 * 24 * 7)  # 7 days
+    JWT_CLOCK_LEEWAY_SECONDS: int = Field(default=60)
     COPY_FLAG_THRESHOLD: float = Field(default=15.0)
     MIN_ANSWER_WORDS: int = Field(default=15)
 

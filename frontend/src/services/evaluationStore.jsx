@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useRef, useState } from 'react';
-import { evaluateSheetStream } from './api';
+import { digitizeSheetStream, evaluateSheetStream } from './api';
 
 const EvaluationContext = createContext(null);
 
@@ -16,9 +16,55 @@ function compareQuestionLabels(a, b) {
   });
 }
 
+function formatEvaluationError(rawMessage) {
+  const txt = String(rawMessage || '').trim();
+  const low = txt.toLowerCase();
+  if (!txt) return 'Evaluation failed. Please retry.';
+  if (low.includes('429') || low.includes('rate limit') || low.includes('rate-limited')) {
+    return 'AI provider rate limit reached. Please wait a few seconds and retry evaluation.';
+  }
+  if (low.includes('503') || low.includes('unavailable') || low.includes('overloaded')) {
+    return 'AI provider is temporarily unavailable. Please try again in a moment.';
+  }
+  if (low.includes('timed out') || low.includes('timeout')) {
+    return 'Primary model took longer than expected and the fallback model could not finish. Please retry evaluation.';
+  }
+  if (low.includes('401') || low.includes('403') || low.includes('api key') || low.includes('unauthorized')) {
+    return 'AI service authentication error. Please verify backend API configuration.';
+  }
+  if (
+    low.includes('evaluation failed across') ||
+    low.includes('please retry') ||
+    low.includes('upload and process')
+  ) {
+    return txt;
+  }
+  return 'Evaluation failed. Please retry.';
+}
+
+function mergeDigitizedAnswer(existingList, evt) {
+  const ans = evt?.answer || (evt?.question_number
+    ? {
+        question_number: evt.question_number,
+        page_numbers: evt.page_numbers || [],
+        content_blocks: evt.content_blocks || [],
+      }
+    : null);
+  if (!ans) return existingList;
+  const qNum = String(ans.question_number || '');
+  const idx = existingList.findIndex((item) => String(item.question_number || '') === qNum);
+  if (idx >= 0) {
+    return existingList.map((item, i) => (i === idx ? ans : item));
+  }
+  return [...existingList, ans];
+}
+
 function makeInitialJob() {
   return {
     isEvaluating: false,
+    isDigitizing: false,
+    digitizingLabel: '',
+    liveAnswers: [],
     status: 'idle',
     lifecyclePhase: 'waiting',
     stage: 'Waiting to start evaluation...',
@@ -74,7 +120,34 @@ export function EvaluationProvider({ children }) {
           onEvent: (evt) => {
             const type = evt.event;
 
-            if (type === 'status') {
+            if (type === 'digitization_started') {
+              updateJob(sheetId, (cur) => ({
+                isDigitizing: true,
+                lifecyclePhase: 'digitizing',
+                digitizingLabel: evt.message || 'Digitizing handwritten pages...',
+                liveAnswers: [],
+                stage: evt.message || 'Digitizing handwritten PDF...',
+                diagnostics: [...cur.diagnostics.slice(-30), evt.message || 'Digitization started'],
+              }));
+            } else if (type === 'digitized_question') {
+              const qLabel = evt.question_number || evt.index || '';
+              updateJob(sheetId, (cur) => ({
+                isDigitizing: true,
+                lifecyclePhase: 'digitizing',
+                digitizingLabel: qLabel ? `Digitizing Question ${qLabel}...` : 'Digitizing answers...',
+                liveAnswers: mergeDigitizedAnswer(cur.liveAnswers || [], evt),
+                stage: qLabel ? `Digitized Question ${qLabel}` : cur.stage,
+                diagnostics: [...cur.diagnostics.slice(-30), `Digitized Q${qLabel}`],
+              }));
+            } else if (type === 'digitization_completed' || type === 'done') {
+              updateJob(sheetId, (cur) => ({
+                isDigitizing: false,
+                digitizingLabel: '',
+                liveAnswers: evt.sheet?.extracted_data?.answers || cur.liveAnswers,
+                updatedSheet: evt.sheet || cur.updatedSheet,
+                diagnostics: [...cur.diagnostics.slice(-30), 'Digitization complete'],
+              }));
+            } else if (type === 'status') {
               const stageKey = evt.stage || '';
               let phase = 'evaluating';
               if (stageKey === 'retrieving_rubric' || stageKey === 'collecting_context') {
@@ -127,13 +200,12 @@ export function EvaluationProvider({ children }) {
               updateJob(sheetId, (cur) => ({
                 lifecyclePhase: 'fallback_activated',
                 fallbackActivated: true,
-                fallbackNotice:
-                  evt.message ||
-                  `Primary model ${evt.primary_model} unavailable; switched to fallback ${evt.fallback_model}.`,
+                fallbackNotice: 'Primary model is unavailable or taking longer than expected. Switching to fallback model.',
                 model: evt.fallback_model || cur.model,
+                stage: 'Switching to fallback model...',
                 diagnostics: [
                   ...cur.diagnostics.slice(-30),
-                  `Fallback activated (${evt.error_category || 'provider_error'}): ${evt.primary_model} -> ${evt.fallback_model}`,
+                  `Switching to fallback model (${evt.error_category || 'provider_error'}): ${evt.primary_model} -> ${evt.fallback_model}`,
                 ],
               }));
             } else if (type === 'question_completed') {
@@ -185,13 +257,17 @@ export function EvaluationProvider({ children }) {
                 ),
               }));
             } else if (type === 'evaluation_failed') {
+              const friendlyErr = formatEvaluationError(evt.message || evt.error);
               updateJob(sheetId, (cur) => ({
                 lifecyclePhase: 'failed',
                 fallbackActivated: cur.fallbackActivated || Boolean(evt.fallback_activated),
-                fallbackNotice: evt.fallback_reason || cur.fallbackNotice,
+                fallbackNotice: evt.fallback_activated
+                  ? 'Switching to fallback model did not succeed — AI provider is temporarily unavailable.'
+                  : cur.fallbackNotice,
+                error: friendlyErr,
                 diagnostics: [
                   ...cur.diagnostics.slice(-30),
-                  `Failed: ${evt.message || evt.error || 'Unknown error'}`,
+                  `Failed: ${friendlyErr}`,
                 ],
               }));
             }
@@ -208,13 +284,94 @@ export function EvaluationProvider({ children }) {
         }));
         return updated;
       } catch (err) {
+        const friendlyErr = formatEvaluationError(err?.message);
         updateJob(sheetId, (cur) => ({
           isEvaluating: false,
+          isDigitizing: false,
+          digitizingLabel: '',
           status: 'error',
           lifecyclePhase: 'failed',
-          stage: 'Evaluation failed',
-          error: err.message || 'Evaluation failed.',
-          diagnostics: [...cur.diagnostics.slice(-30), `Error: ${err.message || 'Evaluation failed'}`],
+          stage: 'Evaluation failed. Please retry.',
+          error: friendlyErr,
+          diagnostics: [...cur.diagnostics.slice(-30), `Error: ${friendlyErr}`],
+        }));
+        throw new Error(friendlyErr);
+      } finally {
+        inFlightRef.current.delete(sheetId);
+      }
+    },
+    [updateJob]
+  );
+
+  const startDigitization = useCallback(
+    async (sheetId) => {
+      if (inFlightRef.current.has(sheetId)) {
+        return null;
+      }
+      inFlightRef.current.add(sheetId);
+      updateJob(sheetId, {
+        ...makeInitialJob(),
+        isDigitizing: true,
+        status: 'digitizing',
+        lifecyclePhase: 'digitizing',
+        digitizingLabel: 'Connecting to Gemini Vision...',
+        stage: 'Digitizing handwritten PDF...',
+        diagnostics: ['Digitization requested'],
+      });
+
+      try {
+        const updated = await digitizeSheetStream(sheetId, {
+          onEvent: (evt) => {
+            const type = evt.event;
+            if (type === 'digitization_started') {
+              updateJob(sheetId, (cur) => ({
+                isDigitizing: true,
+                lifecyclePhase: 'digitizing',
+                digitizingLabel: evt.message || 'Extracting handwritten answers...',
+                liveAnswers: [],
+              }));
+            } else if (type === 'digitized_question') {
+              const qLabel = evt.question_number || evt.index || '';
+              updateJob(sheetId, (cur) => ({
+                isDigitizing: true,
+                lifecyclePhase: 'digitizing',
+                digitizingLabel: qLabel ? `Digitizing Question ${qLabel}...` : 'Digitizing answers...',
+                liveAnswers: mergeDigitizedAnswer(cur.liveAnswers || [], evt),
+                stage: qLabel ? `Digitized Question ${qLabel}` : cur.stage,
+              }));
+            } else if (type === 'done' || type === 'digitization_completed') {
+              updateJob(sheetId, (cur) => ({
+                isDigitizing: false,
+                digitizingLabel: '',
+                status: 'extracted',
+                lifecyclePhase: 'completed',
+                liveAnswers: evt.sheet?.extracted_data?.answers || cur.liveAnswers,
+                updatedSheet: evt.sheet || cur.updatedSheet,
+                stage: 'Digitization complete',
+              }));
+            }
+          },
+        });
+
+        updateJob(sheetId, (cur) => ({
+          isDigitizing: false,
+          digitizingLabel: '',
+          status: 'extracted',
+          lifecyclePhase: 'completed',
+          liveAnswers: updated?.extracted_data?.answers || cur.liveAnswers,
+          updatedSheet: updated,
+          stage: 'Digitization complete',
+        }));
+        return updated;
+      } catch (err) {
+        const msg = err?.message || 'Digitization failed.';
+        updateJob(sheetId, (cur) => ({
+          isDigitizing: false,
+          digitizingLabel: '',
+          status: 'error',
+          lifecyclePhase: 'failed',
+          error: msg,
+          stage: 'Digitization failed',
         }));
         throw err;
       } finally {
@@ -234,7 +391,7 @@ export function EvaluationProvider({ children }) {
   }, []);
 
   return (
-    <EvaluationContext.Provider value={{ jobs, startEvaluation, clearJob }}>
+    <EvaluationContext.Provider value={{ jobs, startEvaluation, startDigitization, clearJob }}>
       {children}
     </EvaluationContext.Provider>
   );

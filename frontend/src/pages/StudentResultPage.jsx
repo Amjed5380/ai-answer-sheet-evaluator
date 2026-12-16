@@ -17,7 +17,12 @@ import {
 import ExamTutorChat from '../components/ExamTutorChat';
 import PDFViewer from '../components/PDFViewer';
 import StudentQuestionEvaluationCard from '../components/StudentQuestionEvaluationCard';
-import { fetchStudentExamPdfBlob, getCachedApiData, getStudentExamDetail } from '../services/api';
+import {
+  downloadAnswerSheetPdf,
+  fetchStudentExamPdfBlob,
+  getCachedApiData,
+  getStudentExamDetail,
+} from '../services/api';
 
 function formatDate(isoStr) {
   if (!isoStr) return '—';
@@ -55,19 +60,19 @@ export default function StudentResultPage({ sheetId, onBack }) {
       setError('');
       setPdfError('');
 
-      const detailPromise = getStudentExamDetail(sheetId)
-        .then((detail) => {
-          if (active) setExam(detail);
-        })
-        .catch((err) => {
-          if (active && !cached) setError(err.message || 'Failed to load examination results.');
-        })
-        .finally(() => {
-          if (active) setLoading(false);
-        });
+      let detail = cached || null;
+      try {
+        detail = await getStudentExamDetail(sheetId);
+        if (active) setExam(detail);
+      } catch (err) {
+        if (active && !cached) setError(err.message || 'Failed to load examination results.');
+      } finally {
+        if (active) setLoading(false);
+      }
 
-      const pdfPromise = fetchStudentExamPdfBlob(sheetId, { download: false })
-        .then((blob) => {
+      if (active && detail && !detail.pdf_url) {
+        try {
+          const blob = await fetchStudentExamPdfBlob(sheetId, { download: false });
           const url = URL.createObjectURL(blob);
           if (!active) {
             URL.revokeObjectURL(url);
@@ -75,12 +80,10 @@ export default function StudentResultPage({ sheetId, onBack }) {
           }
           createdUrl = url;
           setPdfBlobUrl(url);
-        })
-        .catch((pdfErr) => {
+        } catch (pdfErr) {
           if (active) setPdfError(pdfErr.message || 'Original PDF is unavailable.');
-        });
-
-      await Promise.all([detailPromise, pdfPromise]);
+        }
+      }
     }
 
     load();
@@ -90,17 +93,15 @@ export default function StudentResultPage({ sheetId, onBack }) {
     };
   }, [sheetId]);
 
+  const activePdfUrl = exam?.pdf_url || pdfBlobUrl;
+
   const handleDownloadPdf = async () => {
     try {
-      const blob = await fetchStudentExamPdfBlob(sheetId, { download: true });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `answer_sheet_${sheetId}.pdf`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      await downloadAnswerSheetPdf({
+        pdfUrl: exam?.pdf_url,
+        filename: `answer_sheet_${sheetId}.pdf`,
+        fetchFallbackBlob: () => fetchStudentExamPdfBlob(sheetId, { download: true }),
+      });
     } catch (err) {
       setPdfError(err.message || 'Failed to download answer sheet PDF.');
     }
@@ -237,45 +238,60 @@ export default function StudentResultPage({ sheetId, onBack }) {
           </div>
         </div>
 
-        {/* Question-wise Score Chart */}
-        {exam.questions && exam.questions.length > 0 && (
-          <div className="mt-5 border-t border-slate-100 pt-4">
-            <p className="mb-3 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500">
-              <BarChart3 className="h-3.5 w-3.5 text-[#800020]" />
-              Question-Wise Score Breakdown
-            </p>
-            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 md:grid-cols-6">
-              {exam.questions.map((q) => {
-                const qPct =
-                  q.max_marks > 0
-                    ? Math.min(100, Math.round((q.awarded_marks / q.max_marks) * 100))
-                    : 0;
-                const barColor =
-                  qPct >= 100
-                    ? 'bg-emerald-600'
-                    : qPct > 0
-                    ? 'bg-amber-500'
-                    : 'bg-rose-500';
-                return (
-                  <div
-                    key={q.evaluation_id}
-                    className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 text-xs"
-                  >
-                    <div className="flex items-center justify-between font-semibold text-slate-800">
-                      <span>Q{q.question_label}</span>
-                      <span className="text-[#800020]">
-                        {q.awarded_marks}/{q.max_marks}
-                      </span>
+        {/* Question-wise Score Chart (rolls up sub-questions into parent Q cleanly) */}
+        {exam.questions && exam.questions.length > 0 && (() => {
+          const grouped = [];
+          const byParent = new Map();
+          exam.questions.forEach((q) => {
+            const pNo = String(q.question_number || '');
+            let entry = byParent.get(pNo);
+            if (!entry) {
+              entry = { question_number: pNo, items: [] };
+              byParent.set(pNo, entry);
+              grouped.push(entry);
+            }
+            entry.items.push(q);
+          });
+          return (
+            <div className="mt-5 border-t border-slate-100 pt-4">
+              <p className="mb-3 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <BarChart3 className="h-3.5 w-3.5 text-[#800020]" />
+                Question-Wise Score Breakdown
+              </p>
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 md:grid-cols-6">
+                {grouped.map((grp) => {
+                  const hasSubs = grp.items.length > 1 || grp.items.some((i) => Boolean(i.sub_question));
+                  const rolledAwarded = Math.round(grp.items.reduce((acc, i) => acc + Number(i.awarded_marks || 0), 0) * 100) / 100;
+                  const rolledMax = Math.round(grp.items.reduce((acc, i) => acc + Number(i.max_marks || 0), 0) * 100) / 100;
+                  const qPct = rolledMax > 0 ? Math.min(100, Math.round((rolledAwarded / rolledMax) * 100)) : 0;
+                  const barColor =
+                    qPct >= 100 ? 'bg-emerald-600' : qPct > 0 ? 'bg-amber-500' : 'bg-rose-500';
+                  return (
+                    <div
+                      key={`qgrp-${grp.question_number}`}
+                      className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 text-xs"
+                    >
+                      <div className="flex items-center justify-between font-semibold text-slate-800">
+                        <span>Q{grp.question_number}</span>
+                        <span className="text-[#800020]">
+                          {rolledAwarded}/{rolledMax}
+                        </span>
+                      </div>
+                      <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                        <div className={`h-full ${barColor}`} style={{ width: `${qPct}%` }} />
+                      </div>
+                      {hasSubs && (
+                        <p className="mt-1 truncate text-[10px] text-slate-500">
+                          {grp.items.map((i) => `${i.question_label}: ${i.awarded_marks}/${i.max_marks}`).join(' · ')}
+                        </p>
+                      )}
                     </div>
-                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
-                      <div className={`h-full ${barColor}`} style={{ width: `${qPct}%` }} />
-                    </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* Overall Strengths & Areas Requiring Improvement */}
         <div className="mt-5 grid grid-cols-1 gap-4 border-t border-slate-100 pt-4 md:grid-cols-2">
@@ -355,9 +371,9 @@ export default function StudentResultPage({ sheetId, onBack }) {
               </h3>
             </div>
             <div className="flex-1 overflow-hidden">
-              {pdfBlobUrl ? (
+              {activePdfUrl ? (
                 <PDFViewer
-                  fileUrl={pdfBlobUrl}
+                  fileUrl={activePdfUrl}
                   onDownload={handleDownloadPdf}
                   downloadLabel="Download Answer Sheet"
                 />

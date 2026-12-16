@@ -60,13 +60,14 @@ def create_access_token(
 
 def decode_access_token(token: str) -> Dict[str, Any]:
     """
-    Verify and decode a JWT access token.
+    Verify and decode a JWT access token with clock skew tolerance.
     Raises jwt.ExpiredSignatureError or jwt.InvalidTokenError if invalid.
     """
     return jwt.decode(
         token,
         settings.get_jwt_secret(),
         algorithms=[settings.JWT_ALGORITHM],
+        leeway=settings.JWT_CLOCK_LEEWAY_SECONDS,
     )
 
 
@@ -86,6 +87,8 @@ def verify_supabase_access_token(token: str) -> Dict[str, Any]:
     header = jwt.get_unverified_header(token)
     alg = str(header.get("alg") or "")
 
+    leeway = max(0, int(getattr(settings, "JWT_CLOCK_LEEWAY_SECONDS", 60)))
+
     if alg.startswith("HS"):
         jwt_secret = settings.SUPABASE_JWT_SECRET.strip().strip('"\'')
         if not jwt_secret:
@@ -98,6 +101,7 @@ def verify_supabase_access_token(token: str) -> Dict[str, Any]:
             algorithms=[alg],
             issuer=expected_issuer,
             audience=settings.SUPABASE_JWT_AUDIENCE,
+            leeway=leeway,
         )
     else:
         jwk_client = _get_supabase_jwk_client(f"{expected_issuer}/.well-known/jwks.json")
@@ -108,6 +112,7 @@ def verify_supabase_access_token(token: str) -> Dict[str, Any]:
             algorithms=["RS256", "ES256"],
             issuer=expected_issuer,
             audience=settings.SUPABASE_JWT_AUDIENCE,
+            leeway=leeway,
         )
 
     supabase_uid = str(claims.get("sub") or "").strip()

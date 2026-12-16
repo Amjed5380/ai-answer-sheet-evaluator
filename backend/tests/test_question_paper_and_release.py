@@ -385,3 +385,139 @@ def test_question_paper_standalone_marks_fallback_and_gemini_schema_compat():
         ("10(a)", 2.0),
         ("10(b)", 2.0),
     ]
+
+
+def test_subquestion_leaf_max_marks_not_inherited_from_parent_scheme(sqlite_env):
+    from app.schemas import QuestionPaperSubQuestion
+
+    client, db, basket, mock_extraction, mock_llm = sqlite_env
+    headers = {"Authorization": f"Bearer {create_access_token(1, 'teacher', 'prof@college.edu')}"}
+
+    # Configure a 50-mark QP where Q1..Q9 sum to 46 and Q10 (4 marks) splits into 10(a)=2, 10(b)=2
+    basket.question_paper_structure = QuestionPaperStructure(
+        exam_title="Python 50 Marks",
+        total_max_marks=50.0,
+        questions=[
+            QuestionPaperQuestion(question_number="1", label="Q1", question_text="Collections", max_marks=6.0),
+            QuestionPaperQuestion(question_number="2", label="Q2", question_text="Data types", max_marks=3.0),
+            QuestionPaperQuestion(question_number="3", label="Q3", question_text="Type conversion", max_marks=5.0),
+            QuestionPaperQuestion(question_number="4", label="Q4", question_text="Features", max_marks=5.0),
+            QuestionPaperQuestion(question_number="5", label="Q5", question_text="Functions", max_marks=7.0),
+            QuestionPaperQuestion(question_number="6", label="Q6", question_text="Lambda", max_marks=5.0),
+            QuestionPaperQuestion(question_number="7", label="Q7", question_text="Exceptions", max_marks=5.0),
+            QuestionPaperQuestion(question_number="8", label="Q8", question_text="File handling", max_marks=5.0),
+            QuestionPaperQuestion(question_number="9", label="Q9", question_text="Class & Object", max_marks=5.0),
+            QuestionPaperQuestion(
+                question_number="10",
+                label="Q10",
+                question_text="OOP concepts",
+                max_marks=4.0,
+                sub_questions=[
+                    QuestionPaperSubQuestion(sub_question="a", label="10(a)", question_text="Inheritance", max_marks=2.0),
+                    QuestionPaperSubQuestion(sub_question="b", label="10(b)", question_text="Polymorphism", max_marks=2.0),
+                ],
+            ),
+        ],
+    ).model_dump()
+    basket.question_paper_status = "processed"
+    db.add(
+        ReferenceDocument(
+            basket_id=basket.id,
+            doc_type="question_paper",
+            file_name="qp.pdf",
+            file_path="qp.pdf",
+            processing_status="processed",
+            structured_data=basket.question_paper_structure,
+        )
+    )
+    db.commit()
+
+    # Marking Scheme defines combined parent Question 10 [Max Marks: 4]
+    scheme_txt = (
+        b"Maximum Marks: 50\n\n"
+        b"Question 1 [Max Marks: 6]\nCollections.\n\n"
+        b"Question 2 [Max Marks: 3]\nData types.\n\n"
+        b"Question 3 [Max Marks: 5]\nConversion.\n\n"
+        b"Question 4 [Max Marks: 5]\nFeatures.\n\n"
+        b"Question 5 [Max Marks: 7]\nFunctions.\n\n"
+        b"Question 6 [Max Marks: 5]\nLambda.\n\n"
+        b"Question 7 [Max Marks: 5]\nExceptions.\n\n"
+        b"Question 8 [Max Marks: 5]\nFiles.\n\n"
+        b"Question 9 [Max Marks: 5]\nClass.\n\n"
+        b"Question 10 [Max Marks: 4]\nInheritance - 2 marks\nPolymorphism - 2 marks\n"
+    )
+    ms_res = client.post(
+        f"/api/baskets/{basket.id}/references",
+        data={"doc_type": "marking_scheme_answer_key"},
+        files={"file": ("scheme.txt", scheme_txt, "text/plain")},
+        headers=headers,
+    )
+    assert ms_res.status_code == 201
+
+    up = client.post(
+        f"/api/baskets/{basket.id}/sheets",
+        data={"student_email": "alice@college.edu", "roll_number": "PY01"},
+        files={"file": ("alice.pdf", _make_pdf("Q1..Q10"), "application/pdf")},
+        headers=headers,
+    )
+    assert up.status_code == 201
+    sheet_id = up.json()["id"]
+
+    mock_extraction.process_pdf.return_value = ExtractionResponse(
+        success=True,
+        model="gemini-mock",
+        processing_time_seconds=0.5,
+        usage=TokenUsage(input_tokens=10, output_tokens=10, total_tokens=20),
+        extraction=ExtractionResult(
+            student_metadata=StudentMetadata(name="Alice", roll_number="PY01", total_pages_processed=1),
+            answers=[
+                Answer(question_number="1", page_numbers=[1], content_blocks=[ContentBlock(type="text", text="Collections answer")]),
+                Answer(question_number="10(a)", page_numbers=[1], content_blocks=[ContentBlock(type="text", text="Inheritance answer")]),
+                Answer(question_number="10(b)", page_numbers=[1], content_blocks=[ContentBlock(type="text", text="Polymorphism answer")]),
+            ],
+        ),
+    )
+
+    dig_resp = client.post(f"/api/sheets/{sheet_id}/digitize", headers=headers)
+    assert dig_resp.status_code == 200
+    qp_ctx = mock_extraction.process_pdf.call_args.kwargs.get("question_paper_context") or ""
+    assert "CANONICAL LEAF QUESTION IDs:" in qp_ctx
+    assert "10(a)" in qp_ctx and "10(b)" in qp_ctx
+
+    # Simulate LLM over-reporting max_marks=4.0 and awarded_marks=3.0 for leaf 10(a)
+    mock_llm.generate_json_with_metadata.return_value = (
+        BatchEvaluationOutput(
+            evaluations=[
+                SingleQuestionBatchEval(question_label="1", max_marks=6.0, awarded_marks=4.0, confidence=0.9),
+                SingleQuestionBatchEval(question_label="10(a)", max_marks=4.0, awarded_marks=3.0, confidence=0.9),
+                SingleQuestionBatchEval(question_label="10(b)", max_marks=2.0, awarded_marks=2.0, confidence=0.9),
+            ]
+        ),
+        LLMExecutionMetadata(
+            primary_model="mock-primary",
+            fallback_model="mock-fallback",
+            model_used="mock-primary",
+            fallback_activated=False,
+            fallback_reason=None,
+            attempts=1,
+            duration_seconds=0.3,
+            status="success",
+        ),
+    )
+
+    ev_resp = client.post(f"/api/sheets/{sheet_id}/evaluate", headers=headers)
+    assert ev_resp.status_code == 200
+    detail = ev_resp.json()
+
+    # Denominator MUST be exactly 50.0 (not 54.0!), and no false rubric discrepancy warning
+    assert detail["total_max_marks"] == 50.0
+    assert detail["official_total_marks"] == 50.0
+    assert detail["rubric_warnings"] == []
+
+    eval_map = {f"{e['question_number']}({e['sub_question']})" if e["sub_question"] else e["question_number"]: e for e in detail["evaluations"]}
+    assert "10" not in eval_map
+    assert eval_map["10(a)"]["max_marks"] == 2.0
+    assert eval_map["10(a)"]["awarded_marks"] == 2.0  # Clamped from 3.0 to [0, 2.0]
+    assert eval_map["10(b)"]["max_marks"] == 2.0
+    assert eval_map["10(b)"]["awarded_marks"] == 2.0
+    assert detail["total_awarded_marks"] == 8.0  # 4.0 + 2.0 + 2.0 + 0 unattempted

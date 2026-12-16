@@ -15,6 +15,8 @@ from app.schemas import (
     UserResponse,
 )
 from app.services.chunking_service import parse_question_label
+from app.services.pdf_service import PDFService
+from app.services.question_paper_service import build_authoritative_question_map
 from app.services.storage_service import StorageProvider, get_storage_provider
 from app.services.vector_store import VectorStore
 from app.utils.logging_config import logger
@@ -91,22 +93,57 @@ def resolve_effective_evaluation(
 
 
 def compute_sheet_totals(
-    evals: List[Evaluation], db: Optional[Session] = None
+    evals: List[Evaluation],
+    db: Optional[Session] = None,
+    qp_structure: Optional[Dict[str, Any]] = None,
 ) -> Tuple[float, float, Optional[float], List[str], bool]:
     """
     Compute effective awarded total, evaluated max total, official exam total,
     rubric warnings, and whether any teacher override exists on the sheet.
+
+    Aggregates strictly over unique leaf question nodes (preventing parent+subpart
+    or choice-group max-mark double counting) and clamps each node to [0, max_marks].
     """
+    if qp_structure is None and evals:
+        first_sheet = getattr(evals[0], "answer_sheet", None)
+        first_basket = getattr(first_sheet, "basket", None) if first_sheet is not None else None
+        qp_structure = getattr(first_basket, "question_paper_structure", None) if first_basket is not None else None
+
+    auth_map, qp_total, qp_choice_groups = build_authoritative_question_map(qp_structure)
+    choice_group_max_by_id: Dict[str, float] = {
+        str(g.get("group_id")): float(g.get("max_group_marks") or g.get("max_marks") or 0.0)
+        for g in (qp_choice_groups or [])
+        if g.get("group_id")
+    }
+
+    # Normalize & deduplicate evaluations so parent (q, '') and subparts (q, 'a') never double-count
+    entries: List[Tuple[Tuple[str, str], Evaluation, Dict[str, Any]]] = []
+    seen_keys: set[Tuple[str, str]] = set()
+    for ev in evals:
+        q_no, parsed_sub = parse_question_label(str(ev.question_number or ""))
+        sub_q = str(ev.sub_question or parsed_sub or "").strip().lower()
+        key = (q_no, sub_q)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        entries.append((key, ev, resolve_effective_evaluation(ev, db=db)))
+
+    parents_with_leaves = {k[0] for k, _, _ in entries if k[1]}
+    leaf_entries = [item for item in entries if item[0][1] or item[0][0] not in parents_with_leaves]
+
     total_awarded = 0.0
     total_max = 0.0
-    official_total: Optional[float] = None
+    official_total: Optional[float] = float(qp_total) if (qp_total and qp_total > 0) else None
     rubric_warnings: List[str] = []
     has_overrides = False
+    seen_choice_groups: set[str] = set()
 
-    for ev in evals:
-        resolved = resolve_effective_evaluation(ev, db=db)
-        total_awarded += resolved["effective_marks"]
-        total_max += resolved["max_marks"]
+    for key, _, resolved in leaf_entries:
+        node = auth_map.get(key) if auth_map else None
+        node_max = float(node["max_marks"]) if (node and float(node.get("max_marks") or 0.0) > 0.0) else float(resolved["max_marks"])
+        clamped_awarded = round(max(0.0, min(float(resolved["effective_marks"]), node_max)), 2)
+
+        total_awarded += clamped_awarded
         if resolved["is_overridden"]:
             has_overrides = True
 
@@ -117,9 +154,25 @@ def compute_sheet_totals(
         if warn and warn not in rubric_warnings:
             rubric_warnings.append(warn)
 
+        choice_gid = (node.get("choice_group_id") if node else None) or rv.get("choice_group_id")
+        if choice_gid:
+            gid_str = str(choice_gid)
+            if gid_str in seen_choice_groups:
+                continue
+            seen_choice_groups.add(gid_str)
+            grp_max = choice_group_max_by_id.get(gid_str, 0.0)
+            total_max += grp_max if grp_max > 0.0 else node_max
+        else:
+            total_max += node_max
+
+    total_max = round(total_max, 2)
+    total_awarded = round(total_awarded, 2)
+    if total_max > 0.0 and total_awarded > total_max:
+        total_awarded = total_max
+
     return (
-        round(total_awarded, 2),
-        round(total_max, 2),
+        total_awarded,
+        total_max,
         official_total,
         rubric_warnings,
         has_overrides,
@@ -228,6 +281,7 @@ class StudentService:
                 exam_date=sheet.created_at,
                 published_at=None,
                 roll_number=sheet.roll_number,
+                pdf_url=getattr(sheet, "pdf_url", None),
                 is_published=False,
                 result_status=result_status,
                 marks_obtained=None,
@@ -238,8 +292,9 @@ class StudentService:
                 has_teacher_overrides=False,
             )
 
+        qp_struct = getattr(basket, "question_paper_structure", None) if basket is not None else None
         total_awarded, total_max, official_total, _, has_overrides = compute_sheet_totals(
-            evals, db=db
+            evals, db=db, qp_structure=qp_struct
         )
         effective_max = total_max if total_max > 0 else (official_total or 0.0)
         pct = round((total_awarded / effective_max) * 100.0, 2) if effective_max > 0 else 0.0
@@ -253,6 +308,7 @@ class StudentService:
             exam_date=sheet.created_at,
             published_at=getattr(sheet, "published_at", None),
             roll_number=sheet.roll_number,
+            pdf_url=getattr(sheet, "pdf_url", None),
             is_published=True,
             result_status="released",
             marks_obtained=total_awarded,
@@ -483,8 +539,9 @@ class StudentService:
         sheet = self.get_owned_sheet(db, sheet_id, student, require_published=True)
         basket = db.query(Basket).filter(Basket.id == sheet.basket_id).first()
         evals = list(sheet.evaluations or [])
+        qp_struct = getattr(basket, "question_paper_structure", None) if basket is not None else None
         total_awarded, total_max, official_total, _, has_overrides = compute_sheet_totals(
-            evals, db=db
+            evals, db=db, qp_structure=qp_struct
         )
         effective_max = total_max if total_max > 0 else (official_total or 0.0)
         pct = round((total_awarded / effective_max) * 100.0, 2) if effective_max > 0 else 0.0
@@ -527,6 +584,7 @@ class StudentService:
             published_at=getattr(sheet, "published_at", None),
             student_name=sheet.student_name or student.name,
             roll_number=sheet.roll_number,
+            pdf_url=getattr(sheet, "pdf_url", None),
             total_marks_obtained=total_awarded,
             max_marks=effective_max,
             official_total_marks=official_total,
@@ -547,7 +605,9 @@ class StudentService:
         """
         sheet = self.get_owned_sheet(db, sheet_id, student, require_published=True)
         try:
-            pdf_bytes = self.storage.read_file(sheet.pdf_path)
+            pdf_bytes = PDFService.read_pdf_with_fallback(
+                self.storage, sheet.pdf_path, getattr(sheet, "pdf_url", None)
+            )
         except FileNotFoundError:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

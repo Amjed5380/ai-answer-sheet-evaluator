@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import math
 import queue
 import re
+import threading
 import uuid
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from sqlalchemy.orm import Session
@@ -211,6 +212,110 @@ def _format_label(q_no: str, sub_q: str) -> str:
     return f"{q_no}({sub_q})" if sub_q else q_no
 
 
+_RUBRIC_HEADER_MARKS_RE = re.compile(
+    r"(?i)(?:Question\s+\d+\s*)?\[\s*Max(?:imum)?\s*Marks?\s*[:\-]?\s*\d+(?:\.\d+)?\s*\]"
+)
+
+
+def _scope_parent_rubric_for_subquestion(
+    parent_text: str,
+    q_no: str,
+    sub_q: str,
+    sub_prompt: str,
+    sibling_prompts: List[str],
+    leaf_max: float,
+) -> str:
+    """
+    Narrow a combined parent marking-scheme chunk (e.g. 'Question 10 [Max Marks: 4]')
+    down to a specific leaf sub-question ('10(a)', leaf_max=2.0) and rewrite its header
+    so parent total marks never leak into leaf rubric parsing or LLM grading.
+    """
+    cleaned = (parent_text or "").strip()
+    if not cleaned:
+        return ""
+    header_tag = f"Question {_format_label(q_no, sub_q)} [Subpart Max Marks: {leaf_max}]"
+    if _RUBRIC_HEADER_MARKS_RE.search(cleaned):
+        cleaned = _RUBRIC_HEADER_MARKS_RE.sub(header_tag, cleaned, count=1)
+    else:
+        cleaned = f"{header_tag}\n{cleaned}"
+
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    if len(lines) <= 2:
+        return cleaned
+
+    sub_marker = re.compile(rf"(?i)^(?:\(\s*{re.escape(sub_q)}\s*\)|{re.escape(sub_q)}[)\.])(?:\s|$)")
+    any_sub_marker = re.compile(r"(?i)^(?:\(\s*[a-z]\s*\)|[a-z][)\.])(?:\s|$)")
+    matched_block: List[str] = []
+    in_target = False
+    found_explicit = False
+    for ln in lines[1:]:
+        if sub_marker.match(ln):
+            in_target = True
+            found_explicit = True
+            matched_block.append(ln)
+        elif any_sub_marker.match(ln):
+            in_target = False
+        elif in_target:
+            matched_block.append(ln)
+    if found_explicit and matched_block:
+        return "\n".join([lines[0], *matched_block])
+
+    stop = {
+        "explain", "define", "what", "when", "where", "which", "following",
+        "with", "suitable", "examples", "example", "python", "concepts", "concept",
+    }
+
+    def _kw(text: str) -> set[str]:
+        return {w for w in re.findall(r"[a-z]{4,}", (text or "").lower()) if w not in stop}
+
+    target_kw = _kw(sub_prompt)
+    sibling_kw = set().union(*(_kw(sp) for sp in sibling_prompts)) - target_kw
+    if target_kw and sibling_kw:
+        kept: List[str] = [lines[0]]
+        for ln in lines[1:]:
+            ln_kw = _kw(ln)
+            has_t = bool(ln_kw & target_kw)
+            has_s = bool(ln_kw & sibling_kw)
+            if has_t and not has_s:
+                kept.append(ln)
+            elif not has_s and not has_t:
+                kept.append(ln)
+        if len(kept) > 1 and any(_kw(k) & target_kw for k in kept[1:]):
+            return "\n".join(kept)
+
+    return cleaned
+
+
+def _split_parent_answer_into_subparts(
+    answer_text: str,
+    valid_subs: List[str],
+) -> List[Tuple[str, str]]:
+    """
+    If an unsplit parent answer (e.g. '10') clearly contains subpart headers like '(a) ... (b) ...'
+    matching authoritative sub_questions, split them deterministically into leaf entries.
+    """
+    if not answer_text or not valid_subs:
+        return []
+    valid_set = {s.lower() for s in valid_subs}
+    alt = "|".join(re.escape(s) for s in sorted(valid_set, key=len, reverse=True))
+    marker_re = re.compile(
+        rf"(?im)^[ \t]*(?:\(\s*({alt})\s*\)|({alt})\))[ \t:]*(.*)$"
+    )
+    matches = list(marker_re.finditer(answer_text))
+    if not matches:
+        return []
+    results: List[Tuple[str, str]] = []
+    for idx, m in enumerate(matches):
+        code = (m.group(1) or m.group(2) or "").lower()
+        tail_first_line = (m.group(3) or "").strip()
+        start = m.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(answer_text)
+        body = answer_text[start:end].strip()
+        full_body = f"{tail_first_line}\n{body}".strip() if tail_first_line and body else (tail_first_line or body)
+        results.append((code, full_body))
+    return results
+
+
 @dataclass
 class _QuestionEvalBundle:
     """Prepared evaluation bundle pairing one exam question with its RAG context & student answer."""
@@ -252,6 +357,17 @@ class EvaluationService:
         self._vector_store = vector_store
         self.batch_size = max(1, batch_size)
         self.max_workers = max(1, max_workers)
+        self._locks_guard = threading.Lock()
+        self._sheet_locks: Dict[int, threading.RLock] = {}
+
+    def _get_sheet_lock(self, sheet_id: int) -> threading.RLock:
+        """Return a reentrant per-sheet lock so nested digitization/evaluation on one thread never deadlocks while concurrent requests serialize safely."""
+        with self._locks_guard:
+            lock = self._sheet_locks.get(sheet_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._sheet_locks[sheet_id] = lock
+            return lock
 
     @staticmethod
     def _split_balanced_batches(
@@ -302,12 +418,21 @@ class EvaluationService:
         student_email: Optional[str] = None,
         student_name: Optional[str] = None,
         roll_number: Optional[str] = None,
+        pdf_url: Optional[str] = None,
     ) -> AnswerSheet:
         """
         Validate a student's PDF answer sheet, link it to a student account if provided,
-        save the PDF via StorageProvider, and store an AnswerSheet record in PostgreSQL.
+        save the PDF via StorageProvider, and store an AnswerSheet record (plus optional
+        Supabase public pdf_url) in PostgreSQL.
         """
         PDFService.validate_pdf_bytes(pdf_bytes, filename=filename)
+
+        clean_pdf_url: Optional[str] = None
+        if pdf_url is not None and pdf_url.strip():
+            candidate = pdf_url.strip()
+            if not candidate.startswith(("http://", "https://")):
+                raise ValueError("pdf_url must be a valid http(s) URL.")
+            clean_pdf_url = candidate
 
         resolved_student: Optional[User] = None
         if student_id is not None:
@@ -337,6 +462,7 @@ class EvaluationService:
             student_name=final_name,
             roll_number=final_roll,
             pdf_path=saved_path,
+            pdf_url=clean_pdf_url,
             status="uploaded",
         )
         db.add(sheet)
@@ -354,46 +480,63 @@ class EvaluationService:
         )
         return sheet
 
-    def digitize_answer_sheet(self, db: Session, sheet: AnswerSheet) -> AnswerSheet:
-        """
-        Run Phase 1 Gemini single-pass VLM digitization on the stored answer sheet PDF
-        and persist the structured extracted JSON into PostgreSQL.
-        """
-        pdf_bytes = self.storage.read_file(sheet.pdf_path)
-        filename = sheet.pdf_path.rsplit("/", 1)[-1]
+    def _prepare_digitization_context(
+        self, db: Optional[Session], sheet: AnswerSheet
+    ) -> Tuple[bytes, str, Optional[Dict[str, Any]], Optional[str]]:
+        pdf_bytes = PDFService.read_pdf_with_fallback(
+            self.storage, sheet.pdf_path, getattr(sheet, "pdf_url", None)
+        )
+        filename = sheet.pdf_path.rsplit("/", 1)[-1] if sheet.pdf_path else f"sheet_{sheet.id}.pdf"
 
         qp_structure = None
         if db is not None:
             basket = db.query(Basket).filter(Basket.id == sheet.basket_id).first()
             qp_structure = getattr(basket, "question_paper_structure", None) if basket else None
 
-        qp_context = format_question_paper_context(qp_structure) if qp_structure else None
-        if qp_context:
-            extraction_resp = self.extraction_service.process_pdf(
-                pdf_bytes=pdf_bytes,
-                filename=filename,
-                question_paper_context=qp_context,
-            )
-        else:
-            extraction_resp = self.extraction_service.process_pdf(
-                pdf_bytes=pdf_bytes,
-                filename=filename,
-            )
-        extraction_dict = extraction_resp.extraction.model_dump()
+        qp_context = None
+        if qp_structure:
+            scheme_chunks: List[Dict[str, Any]] = []
+            try:
+                scheme_chunks = self.vector_store.get_by_filter(
+                    VectorStore.COLLECTION_REFERENCE_CHUNKS,
+                    where={"basket_id": sheet.basket_id},
+                )
+            except Exception:
+                scheme_chunks = []
+            qp_context = format_question_paper_context(qp_structure, scheme_chunks=scheme_chunks)
 
+        return pdf_bytes, filename, qp_structure, qp_context
+
+    @staticmethod
+    def _tag_unmapped_answer(
+        ans_dict: Dict[str, Any], auth_map: Optional[Dict[Tuple[str, str], Dict[str, Any]]]
+    ) -> Dict[str, Any]:
+        if not auth_map:
+            return ans_dict
+        parent_nos = {k[0] for k in auth_map.keys()}
+        q_no, sub_q = canonicalize_question_key(str(ans_dict.get("question_number") or ""))
+        mapped = (
+            (q_no, sub_q) in auth_map
+            or (sub_q == "" and q_no in parent_nos)
+            or (sub_q != "" and (q_no, "") in auth_map)
+        )
+        if not mapped:
+            ans_dict["unmapped_to_question_paper"] = True
+        return ans_dict
+
+    def _finalize_digitization(
+        self,
+        db: Session,
+        sheet: AnswerSheet,
+        extraction_resp,
+        qp_structure: Optional[Dict[str, Any]],
+    ) -> AnswerSheet:
+        extraction_dict = extraction_resp.extraction.model_dump()
         if qp_structure:
             auth_map, _, _ = build_authoritative_question_map(qp_structure)
             if auth_map:
-                parent_nos = {k[0] for k in auth_map.keys()}
                 for ans in extraction_dict.get("answers") or []:
-                    q_no, sub_q = canonicalize_question_key(str(ans.get("question_number") or ""))
-                    mapped = (
-                        (q_no, sub_q) in auth_map
-                        or (sub_q == "" and q_no in parent_nos)
-                        or (sub_q != "" and (q_no, "") in auth_map)
-                    )
-                    if not mapped:
-                        ans["unmapped_to_question_paper"] = True
+                    self._tag_unmapped_answer(ans, auth_map)
 
         sheet.extracted_data = extraction_dict
         meta = extraction_resp.extraction.student_metadata
@@ -410,6 +553,114 @@ class EvaluationService:
             f"{len(extraction_dict.get('answers', []))} answers extracted."
         )
         return sheet
+
+    def digitize_answer_sheet(self, db: Session, sheet: AnswerSheet) -> AnswerSheet:
+        """
+        Run Phase 1 Gemini single-pass VLM digitization on the stored answer sheet PDF
+        and persist the structured extracted JSON into PostgreSQL.
+        """
+        pdf_bytes, filename, qp_structure, qp_context = self._prepare_digitization_context(db, sheet)
+        if qp_context:
+            extraction_resp = self.extraction_service.process_pdf(
+                pdf_bytes=pdf_bytes,
+                filename=filename,
+                question_paper_context=qp_context,
+            )
+        else:
+            extraction_resp = self.extraction_service.process_pdf(
+                pdf_bytes=pdf_bytes,
+                filename=filename,
+            )
+        return self._finalize_digitization(db, sheet, extraction_resp, qp_structure)
+
+    def digitize_answer_sheet_stream(
+        self, db: Session, sheet: AnswerSheet
+    ) -> Iterator[Dict[str, Any]]:
+        """
+        Stream digitization progress and extracted question blocks incrementally over SSE
+        until the full sheet is persisted as 'extracted' and a final 'done' event is emitted.
+        """
+        with self._get_sheet_lock(sheet.id):
+            yield {
+                "event": "digitization_started",
+                "sheet_id": sheet.id,
+                "status": "processing",
+                "message": "Connecting to Gemini Vision to extract answers...",
+            }
+            pdf_bytes, filename, qp_structure, qp_context = self._prepare_digitization_context(db, sheet)
+            auth_map = build_authoritative_question_map(qp_structure)[0] if qp_structure else None
+
+            use_real_stream = (
+                isinstance(self.extraction_service, ExtractionService)
+                and self.extraction_service.gemini_service.is_configured()
+            )
+            final_resp = None
+
+            if use_real_stream:
+                stream_kwargs: Dict[str, Any] = {"pdf_bytes": pdf_bytes, "filename": filename}
+                if qp_context:
+                    stream_kwargs["question_paper_context"] = qp_context
+                for ev in self.extraction_service.stream_process_pdf(**stream_kwargs):
+                    if ev.get("event") == "digitized_question":
+                        ans_obj = ev["answer"]
+                        ans_dict = ans_obj.model_dump() if hasattr(ans_obj, "model_dump") else dict(ans_obj)
+                        self._tag_unmapped_answer(ans_dict, auth_map)
+                        q_lbl = str(ans_dict.get("question_number") or ev.get("index", ""))
+                        yield {
+                            "event": "digitized_question",
+                            "sheet_id": sheet.id,
+                            "index": ev.get("index", 1),
+                            "repaired": bool(ev.get("repaired")),
+                            "question_number": q_lbl,
+                            "page_numbers": ans_dict.get("page_numbers") or [],
+                            "answer_text": format_answer_content(ans_dict),
+                            "content_blocks": ans_dict.get("content_blocks") or [],
+                            "answer": ans_dict,
+                            "message": f"Digitized Question {q_lbl}...",
+                        }
+                    elif ev.get("event") == "extraction_response":
+                        final_resp = ev["response"]
+            else:
+                if qp_context:
+                    final_resp = self.extraction_service.process_pdf(
+                        pdf_bytes=pdf_bytes,
+                        filename=filename,
+                        question_paper_context=qp_context,
+                    )
+                else:
+                    final_resp = self.extraction_service.process_pdf(
+                        pdf_bytes=pdf_bytes,
+                        filename=filename,
+                    )
+                for idx, ans_obj in enumerate(final_resp.extraction.answers, start=1):
+                    ans_dict = ans_obj.model_dump()
+                    self._tag_unmapped_answer(ans_dict, auth_map)
+                    q_lbl = str(ans_dict.get("question_number") or idx)
+                    yield {
+                        "event": "digitized_question",
+                        "sheet_id": sheet.id,
+                        "index": idx,
+                        "repaired": False,
+                        "question_number": q_lbl,
+                        "page_numbers": ans_dict.get("page_numbers") or [],
+                        "answer_text": format_answer_content(ans_dict),
+                        "content_blocks": ans_dict.get("content_blocks") or [],
+                        "answer": ans_dict,
+                        "message": f"Digitized Question {q_lbl}...",
+                    }
+
+            if final_resp is None:
+                raise RuntimeError("Digitization stream completed without returning extracted data.")
+
+            updated = self._finalize_digitization(db, sheet, final_resp, qp_structure)
+            yield {
+                "event": "digitization_completed",
+                "sheet_id": updated.id,
+                "status": updated.status,
+                "total_questions": len((updated.extracted_data or {}).get("answers") or []),
+                "message": "Digitization complete.",
+                "sheet": updated,
+            }
 
     def _heal_stale_reference_chunks(
         self,
@@ -612,20 +863,40 @@ class EvaluationService:
                 # Non-QP reference entry ignored for authoritative grading
                 del ref_map[r_key]
 
-        # Validate official question totals vs declared exam total (accounting for internal choice groups)
+        # Validate official question totals vs declared exam total (unique leaf nodes + choice groups)
         question_max_map: Dict[str, float] = {}
         seen_choice_groups: set[str] = set()
-        for k, v in ref_map.items():
-            grp = choice_lookup.get(k) or (choice_parent_lookup.get(k[0]) if not k[1] else None)
-            if grp:
-                gid = str(grp.get("group_id") or "")
-                if gid and gid in seen_choice_groups:
+        if auth_map:
+            for k, v in auth_map.items():
+                grp = choice_lookup.get(k) or choice_parent_lookup.get(k[0])
+                if grp:
+                    gid = str(grp.get("group_id") or "")
+                    if gid and gid in seen_choice_groups:
+                        continue
+                    if gid:
+                        seen_choice_groups.add(gid)
+                    question_max_map[gid or _format_label(k[0], k[1])] = float(
+                        grp.get("max_group_marks") or grp.get("max_marks") or v["max_marks"]
+                    )
+                elif float(v["max_marks"]) > 0.0:
+                    question_max_map[_format_label(k[0], k[1])] = float(v["max_marks"])
+        else:
+            ref_parents_with_subs = {k[0] for k in ref_map.keys() if k[1]}
+            for k, v in ref_map.items():
+                if not k[1] and k[0] in ref_parents_with_subs:
                     continue
-                if gid:
-                    seen_choice_groups.add(gid)
-                question_max_map[gid or _format_label(k[0], k[1])] = float(grp.get("max_group_marks") or grp.get("max_marks") or v["max_marks"])
-            elif float(v["max_marks"]) > 0.0:
-                question_max_map[_format_label(k[0], k[1])] = float(v["max_marks"])
+                grp = choice_lookup.get(k) or (choice_parent_lookup.get(k[0]) if not k[1] else None)
+                if grp:
+                    gid = str(grp.get("group_id") or "")
+                    if gid and gid in seen_choice_groups:
+                        continue
+                    if gid:
+                        seen_choice_groups.add(gid)
+                    question_max_map[gid or _format_label(k[0], k[1])] = float(
+                        grp.get("max_group_marks") or grp.get("max_marks") or v["max_marks"]
+                    )
+                elif float(v["max_marks"]) > 0.0:
+                    question_max_map[_format_label(k[0], k[1])] = float(v["max_marks"])
 
         rubric_discrepancy = validate_exam_rubric_totals(question_max_map, official_exam_total)
         if rubric_discrepancy:
@@ -695,7 +966,17 @@ class EvaluationService:
                     if text_to_store:
                         text_to_store = f"[Subpart {sub_q}] {text_to_store}"
                 elif sub_q == "" and q_no in auth_parent_nos:
-                    pass
+                    valid_subs = [ak[1] for ak in auth_map.keys() if ak[0] == q_no and ak[1]]
+                    split_parts = _split_parent_answer_into_subparts(formatted, valid_subs)
+                    if split_parts:
+                        for s_code, s_body in split_parts:
+                            sk = (q_no, s_code)
+                            if sk not in student_map:
+                                student_map[sk] = s_body
+                                ordered_keys.append(sk)
+                            elif s_body:
+                                student_map[sk] = f"{student_map[sk]}\n\n{s_body}".strip()
+                        continue
                 else:
                     # Student answer does not match any official question in the Question Paper
                     if formatted.strip():
@@ -723,46 +1004,98 @@ class EvaluationService:
             unmapped_note = f"Unmapped student answer(s) flagged for review: {unmapped_labels}."
             rubric_discrepancy = f"{rubric_discrepancy} | {unmapped_note}" if rubric_discrepancy else unmapped_note
 
-        # Add any exam questions from Marking Scheme / Answer Key that the student skipped!
+        # Add any exam questions from Authoritative QP (or Reference Map) that the student skipped!
         student_parent_nos = {k[0] for k in student_map.keys()}
         extra_ref_keys: List[Tuple[str, str]] = []
-        for ref_key in ref_map.keys():
+        source_keys = auth_map.keys() if auth_map else ref_map.keys()
+        ref_parents_with_subs = {k[0] for k in source_keys if k[1]}
+        for ref_key in source_keys:
             if ref_key in student_map:
                 continue
-            # If student answered parent question '6' (which covers 6a & 6b inside text),
-            # don't add a duplicate unattempted '6(a)' row — merge its reference into ('6', '') instead.
-            if ref_key[1] and (ref_key[0], "") in student_map:
+            # If student answered parent question '6' (covering 6a & 6b in one combined block),
+            # don't add duplicate unattempted '6(a)' rows — unless a specific leaf was already split out.
+            if ref_key[1] and (ref_key[0], "") in student_map and not any(
+                sk[0] == ref_key[0] and sk[1] for sk in student_map.keys()
+            ):
                 continue
             if not ref_key[1] and ref_key[0] in student_parent_nos:
+                continue
+            if not ref_key[1] and ref_key[0] in ref_parents_with_subs:
                 continue
             extra_ref_keys.append(ref_key)
 
         def _sort_key(k: Tuple[str, str]):
             return (0, int(k[0]), k[1]) if k[0].isdigit() else (1, k[0], k[1])
 
-        all_keys = sorted(dict.fromkeys(ordered_keys + extra_ref_keys), key=_sort_key)
+        raw_all_keys = sorted(dict.fromkeys(ordered_keys + extra_ref_keys), key=_sort_key)
+        # Strict invariant: never evaluate both a bare parent (q_no, '') and its leaf sub-questions (q_no, sub)
+        keys_with_subs = {k[0] for k in raw_all_keys if k[1]}
+        all_keys = [k for k in raw_all_keys if k[1] or k[0] not in keys_with_subs]
 
-        # Build RAG bundle for each question
+        # Build RAG bundle for each unique leaf question node
         bundles: List[_QuestionEvalBundle] = []
         for q_no, sub_q in all_keys:
             student_text = student_map.get((q_no, sub_q), "")
 
             schemes: List[str] = []
             keys: List[str] = []
-            max_marks = 0.0
+            exact_max = 0.0
+            auth_leaf_max = 0.0
+            if auth_map:
+                if (q_no, sub_q) in auth_map:
+                    auth_leaf_max = float(auth_map[(q_no, sub_q)]["max_marks"])
+                elif sub_q == "" and any(ak[0] == q_no for ak in auth_map):
+                    auth_leaf_max = round(
+                        sum(float(av["max_marks"]) for ak, av in auth_map.items() if ak[0] == q_no),
+                        2,
+                    )
 
-            # Merge exact match plus sub-question/parent chunks belonging to the same question
+            sub_prompt = (auth_map.get((q_no, sub_q), {}) or {}).get("question_text", "") if auth_map else ""
+            sibling_prompts = [
+                (av.get("question_text") or "").strip()
+                for ak, av in (auth_map or {}).items()
+                if ak[0] == q_no and ak[1] and ak[1] != sub_q
+            ]
+
+            # Gather exact leaf chunks first, then supplement with parent rubric (NEVER inheriting parent max_marks)
             for r_key, r_val in ref_map.items():
                 exact = r_key == (q_no, sub_q)
                 parent_covers_sub = (sub_q == "" and r_key[0] == q_no)
                 sub_falls_back_to_parent = (sub_q != "" and r_key == (q_no, ""))
-                if exact or parent_covers_sub or sub_falls_back_to_parent:
+                if exact:
                     schemes.extend(r_val["schemes"])
                     keys.extend(r_val["keys"])
-                    if r_val["max_marks"] > max_marks:
-                        max_marks = r_val["max_marks"]
+                    if r_val["max_marks"] > exact_max:
+                        exact_max = r_val["max_marks"]
+                elif parent_covers_sub:
+                    schemes.extend(r_val["schemes"])
+                    keys.extend(r_val["keys"])
+                    if not r_key[1] and r_val["max_marks"] > exact_max:
+                        exact_max = r_val["max_marks"]
+                elif sub_falls_back_to_parent:
+                    resolved_leaf_max = auth_leaf_max or exact_max
+                    for sch in r_val["schemes"]:
+                        schemes.append(
+                            _scope_parent_rubric_for_subquestion(
+                                sch, q_no, sub_q, sub_prompt, sibling_prompts, resolved_leaf_max
+                            )
+                        )
+                    for ky in r_val["keys"]:
+                        keys.append(
+                            _scope_parent_rubric_for_subquestion(
+                                ky, q_no, sub_q, sub_prompt, sibling_prompts, resolved_leaf_max
+                            )
+                        )
 
-            target_max = max_marks if max_marks > 0.0 else float(default_max_marks)
+            # Strictly prefer authoritative leaf max_marks; only fall back to parent max_marks when atomic
+            if auth_leaf_max > 0.0:
+                target_max = auth_leaf_max
+            elif exact_max > 0.0:
+                target_max = exact_max
+            elif sub_q != "" and (q_no, "") in ref_map and ref_map[(q_no, "")]["max_marks"] > 0.0:
+                target_max = float(ref_map[(q_no, "")]["max_marks"])
+            else:
+                target_max = float(default_max_marks)
             # Parse rubric structure deterministically for prompt & backend validation
             dedup_schemes = list(dict.fromkeys(schemes))
             dedup_keys = list(dict.fromkeys(keys))
@@ -1496,6 +1829,96 @@ class EvaluationService:
                     ev_data["rubric_verification"] = ev_ex_warn
                     ev.evidence = ev_data
 
+    @staticmethod
+    def _upsert_evaluation_rows(
+        db: Session,
+        sheet_id: int,
+        new_rows: List[Evaluation],
+    ) -> None:
+        """Idempotently upsert Evaluation rows keyed by normalized (question_number, sub_question)."""
+        existing = db.query(Evaluation).filter(Evaluation.answer_sheet_id == sheet_id).all()
+        existing_by_key: Dict[Tuple[str, str], Evaluation] = {}
+        duplicates: List[Evaluation] = []
+        for row in existing:
+            k = (str(row.question_number or ""), str(row.sub_question or "").lower())
+            if k in existing_by_key:
+                duplicates.append(row)
+            else:
+                existing_by_key[k] = row
+        for dup in duplicates:
+            db.delete(dup)
+
+        for ev in new_rows:
+            k = (str(ev.question_number or ""), str(ev.sub_question or "").lower())
+            cur = existing_by_key.get(k)
+            if cur is not None:
+                cur.max_marks = ev.max_marks
+                cur.awarded_marks = ev.awarded_marks
+                cur.step_breakdown = ev.step_breakdown
+                cur.feedback = ev.feedback
+                cur.evidence = ev.evidence
+                cur.confidence = ev.confidence
+            else:
+                db.add(ev)
+                existing_by_key[k] = ev
+
+    def _persist_partial_batch(
+        self,
+        db: Session,
+        sheet: AnswerSheet,
+        batch_evals: List[Evaluation],
+    ) -> None:
+        """Persist completed batch questions safely during an incomplete run without marking the sheet evaluated."""
+        if not batch_evals or sheet.status in ("evaluated", "reviewed"):
+            return
+        self._upsert_evaluation_rows(db, sheet.id, batch_evals)
+        sheet.is_published = False
+        db.commit()
+
+    def _filter_remaining_attempted_bundles(
+        self,
+        db: Session,
+        sheet: AnswerSheet,
+        attempted_bundles: List[_QuestionEvalBundle],
+        eval_by_label: Dict[str, Evaluation],
+    ) -> List[_QuestionEvalBundle]:
+        """
+        When retrying an incomplete sheet (status != evaluated/reviewed), reuse valid
+        already-completed question evaluations from PostgreSQL instead of re-grading them.
+        """
+        if sheet.status in ("evaluated", "reviewed"):
+            return list(attempted_bundles)
+
+        existing = db.query(Evaluation).filter(Evaluation.answer_sheet_id == sheet.id).all()
+        if not existing:
+            return list(attempted_bundles)
+
+        by_key: Dict[Tuple[str, str], Evaluation] = {
+            (str(r.question_number or ""), str(r.sub_question or "").lower()): r
+            for r in existing
+        }
+        remaining: List[_QuestionEvalBundle] = []
+        reused = 0
+        for b in attempted_bundles:
+            row = by_key.get((b.q_no, b.sub_q.lower()))
+            audit = (row.evidence or {}).get("model_audit") if row else None
+            audit_status = (audit or {}).get("status") if isinstance(audit, dict) else None
+            if (
+                row is not None
+                and abs(float(row.max_marks or 0.0) - float(b.max_marks)) <= 0.01
+                and audit_status in ("success", "fallback_success")
+            ):
+                eval_by_label[b.label] = row
+                reused += 1
+            else:
+                remaining.append(b)
+        if reused:
+            logger.info(
+                f"Sheet id={sheet.id}: Reusing {reused} previously completed question evaluation(s); "
+                f"{len(remaining)} remaining."
+            )
+        return remaining
+
     def _finalize_evaluations(
         self,
         db: Session,
@@ -1504,17 +1927,21 @@ class EvaluationService:
         attempted_bundles: List[_QuestionEvalBundle],
         eval_by_label: Dict[str, Evaluation],
     ) -> AnswerSheet:
-        """Enforce strict limits/choices, atomically replace Evaluation rows, and index student answers non-fatally."""
-        self._enforce_strict_marks_and_choices(bundles, eval_by_label)
-        existing_evals = (
-            db.query(Evaluation).filter(Evaluation.answer_sheet_id == sheet.id).all()
-        )
-        for old_ev in existing_evals:
-            db.delete(old_ev)
-        db.flush()
+        """Enforce strict limits/choices, atomically upsert unique Evaluation rows, and index student answers non-fatally."""
+        missing = [b.label for b in bundles if b.label not in eval_by_label]
+        if missing:
+            raise RuntimeError(
+                f"Incomplete evaluation for sheet id={sheet.id}: missing question(s) {', '.join(missing)}."
+            )
 
-        for b in bundles:
-            db.add(eval_by_label[b.label])
+        self._enforce_strict_marks_and_choices(bundles, eval_by_label)
+        target_keys = {(b.q_no, b.sub_q.lower()) for b in bundles}
+        existing_evals = db.query(Evaluation).filter(Evaluation.answer_sheet_id == sheet.id).all()
+        for old_ev in existing_evals:
+            if (str(old_ev.question_number or ""), str(old_ev.sub_question or "").lower()) not in target_keys:
+                db.delete(old_ev)
+
+        self._upsert_evaluation_rows(db, sheet.id, [eval_by_label[b.label] for b in bundles])
 
         sheet.status = "evaluated"
         db.commit()
@@ -1545,48 +1972,54 @@ class EvaluationService:
         1. Auto-digitizes first if extracted_data is missing.
         2. Collects ALL exam questions (reference questions + student answers) and pre-fetches RAG context.
         3. Scores unattempted/blank questions at 0.0 deterministically (0 LLM tokens).
-        4. Sends attempted questions in batches of up to `batch_size` (default 8) in a SINGLE LLM call per batch,
-           avoiding OpenRouter 20 req/min limits even on 20+ question exams.
-        5. Heals any question omitted by a batch via single-question fallback.
+        4. Sends remaining attempted questions in batches; preserves partial batches on incomplete sheets.
+        5. Finalizes atomically (no duplicate rows, accurate status).
         """
-        if not sheet.extracted_data:
-            sheet = self.digitize_answer_sheet(db, sheet)
+        with self._get_sheet_lock(sheet.id):
+            if not sheet.extracted_data:
+                sheet = self.digitize_answer_sheet(db, sheet)
 
-        bundles, general_rubrics, attempted_bundles, eval_by_label = self._prepare_evaluation_context(
-            db, sheet, default_max_marks
-        )
+            bundles, general_rubrics, attempted_bundles, eval_by_label = self._prepare_evaluation_context(
+                db, sheet, default_max_marks
+            )
+            pending_attempted = self._filter_remaining_attempted_bundles(
+                db, sheet, attempted_bundles, eval_by_label
+            )
 
-        batches = self._split_balanced_batches(attempted_bundles, self.batch_size)
-        if len(batches) == 1:
-            batch = batches[0]
-            sys_prompt, usr_prompt = self._build_batch_prompts(batch, general_rubrics)
-            batch_output, meta = self.llm_provider.generate_json_with_metadata(
-                prompt=usr_prompt,
-                schema=BatchEvaluationOutput,
-                system_prompt=sys_prompt,
-            )
-            self._map_batch_results(
-                sheet.id, batch, batch_output, meta, general_rubrics, eval_by_label
-            )
-        elif len(batches) > 1:
-            def _run_batch(batch_items: List[_QuestionEvalBundle]):
-                sys_prompt, usr_prompt = self._build_batch_prompts(batch_items, general_rubrics)
-                out, meta_res = self.llm_provider.generate_json_with_metadata(
+            batches = self._split_balanced_batches(pending_attempted, self.batch_size)
+            if len(batches) == 1:
+                batch = batches[0]
+                sys_prompt, usr_prompt = self._build_batch_prompts(batch, general_rubrics)
+                batch_output, meta = self.llm_provider.generate_json_with_metadata(
                     prompt=usr_prompt,
                     schema=BatchEvaluationOutput,
                     system_prompt=sys_prompt,
                 )
-                return batch_items, out, meta_res
-
-            with ThreadPoolExecutor(max_workers=min(self.max_workers, len(batches))) as pool:
-                futures = [pool.submit(_run_batch, b) for b in batches]
-                for fut in as_completed(futures):
-                    batch_items, batch_output, meta = fut.result()
-                    self._map_batch_results(
-                        sheet.id, batch_items, batch_output, meta, general_rubrics, eval_by_label
+                self._map_batch_results(
+                    sheet.id, batch, batch_output, meta, general_rubrics, eval_by_label
+                )
+            elif len(batches) > 1:
+                def _run_batch(batch_items: List[_QuestionEvalBundle]):
+                    sys_prompt, usr_prompt = self._build_batch_prompts(batch_items, general_rubrics)
+                    out, meta_res = self.llm_provider.generate_json_with_metadata(
+                        prompt=usr_prompt,
+                        schema=BatchEvaluationOutput,
+                        system_prompt=sys_prompt,
                     )
+                    return batch_items, out, meta_res
 
-        return self._finalize_evaluations(db, sheet, bundles, attempted_bundles, eval_by_label)
+                with ThreadPoolExecutor(max_workers=min(self.max_workers, len(batches))) as pool:
+                    futures = [pool.submit(_run_batch, b) for b in batches]
+                    for fut in as_completed(futures):
+                        batch_items, batch_output, meta = fut.result()
+                        self._map_batch_results(
+                            sheet.id, batch_items, batch_output, meta, general_rubrics, eval_by_label
+                        )
+                        self._persist_partial_batch(
+                            db, sheet, [eval_by_label[b.label] for b in batch_items]
+                        )
+
+            return self._finalize_evaluations(db, sheet, bundles, attempted_bundles, eval_by_label)
 
     @staticmethod
     def _serialize_question_event_payload(
@@ -1694,13 +2127,26 @@ class EvaluationService:
         )
 
         try:
+          with self._get_sheet_lock(sheet.id):
             if not sheet.extracted_data:
                 yield {
                     "event": "status",
                     "stage": "digitizing",
                     "message": "Digitizing handwritten PDF before evaluation...",
                 }
-                sheet = self.digitize_answer_sheet(db, sheet)
+                for dig_ev in self.digitize_answer_sheet_stream(db, sheet):
+                    d_type = dig_ev.get("event")
+                    if d_type == "digitization_completed":
+                        sheet = dig_ev["sheet"]
+                        yield {
+                            "event": "digitization_completed",
+                            "sheet_id": sheet.id,
+                            "status": sheet.status,
+                            "total_questions": dig_ev.get("total_questions", 0),
+                            "message": dig_ev.get("message"),
+                        }
+                    else:
+                        yield dig_ev
 
             yield {
                 "event": "status",
@@ -1709,6 +2155,9 @@ class EvaluationService:
             }
             bundles, general_rubrics, attempted_bundles, eval_by_label = self._prepare_evaluation_context(
                 db, sheet, default_max_marks
+            )
+            pending_attempted = self._filter_remaining_attempted_bundles(
+                db, sheet, attempted_bundles, eval_by_label
             )
 
             official_total = next((b.official_exam_total for b in bundles if b.official_exam_total), None)
@@ -1749,25 +2198,30 @@ class EvaluationService:
             bundle_index_map = {b.label: idx for idx, b in enumerate(bundles, start=1)}
             completed_count = 0
 
-            # 1. Deterministically finalize unattempted/blank questions first (0 LLM tokens)
+            # 1. Deterministically emit unattempted & reused completed questions first
             for b in bundles:
-                if b.student_answer.strip():
+                if b.label not in eval_by_label:
                     continue
                 idx = bundle_index_map[b.label]
                 completed_count += 1
+                is_att = bool(b.student_answer.strip())
                 yield from self._iter_question_events(
                     bundle=b,
                     ev_row=eval_by_label[b.label],
                     index=idx,
                     completed_count=completed_count,
                     total_q=total_q,
-                    attempted=False,
-                    model_name="deterministic_unattempted_check",
-                    start_message=f"Question {b.label} not attempted ({idx}/{total_q})...",
+                    attempted=is_att,
+                    model_name="reused_partial_eval" if is_att else "deterministic_unattempted_check",
+                    start_message=(
+                        f"Reusing completed Question {b.label} ({idx}/{total_q})..."
+                        if is_att
+                        else f"Question {b.label} not attempted ({idx}/{total_q})..."
+                    ),
                 )
 
-            # 2. Evaluate all attempted questions in a single step, or in parallel balanced micro-batches
-            batches = self._split_balanced_batches(attempted_bundles, self.batch_size)
+            # 2. Evaluate remaining attempted questions in a single step, or in parallel balanced micro-batches
+            batches = self._split_balanced_batches(pending_attempted, self.batch_size)
             total_batches = len(batches)
             if total_batches == 1:
                 batch = batches[0]
@@ -1775,7 +2229,7 @@ class EvaluationService:
                     "event": "status",
                     "stage": "evaluating",
                     "model": primary_model,
-                    "message": f"Evaluating all {len(batch)} attempted question(s) in a single pass...",
+                    "message": f"Evaluating {len(batch)} attempted question(s) in a single pass...",
                 }
                 sys_prompt, usr_prompt = self._build_batch_prompts(batch, general_rubrics)
                 batch_output = None
@@ -1818,7 +2272,7 @@ class EvaluationService:
                     "stage": "evaluating",
                     "model": primary_model,
                     "message": (
-                        f"Evaluating {len(attempted_bundles)} attempted questions across "
+                        f"Evaluating {len(pending_attempted)} attempted questions across "
                         f"{total_batches} parallel batches..."
                     ),
                 }
@@ -1871,6 +2325,9 @@ class EvaluationService:
                             batch_items, batch_output, meta = payload
                             self._map_batch_results(
                                 sheet.id, batch_items, batch_output, meta, general_rubrics, eval_by_label
+                            )
+                            self._persist_partial_batch(
+                                db, sheet, [eval_by_label[b.label] for b in batch_items]
                             )
                             for b in batch_items:
                                 idx = bundle_index_map[b.label]

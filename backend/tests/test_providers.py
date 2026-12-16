@@ -825,3 +825,78 @@ def test_prefer_gemini_eval_fast_path_and_openrouter_fallback():
     assert mock_or.call_count == 1
     assert res.marks == 3.5
     assert res.feedback == "OpenRouter fallback"
+
+
+def test_timeout_tries_openrouter_fallback_then_gemini_503_retry_succeeds():
+    """Timeout on primary tries OpenRouter fallback first (never skipped), then Gemini retries 503 and succeeds."""
+    provider = LLMProvider(
+        api_key="mock_key",
+        max_retries=2,
+        base_delay=0.01,
+        gemini_api_key="mock_gemini_key",
+        gemini_model="gemini-3.5-flash-lite",
+        gemini_fallback_enabled=True,
+        prefer_gemini_eval=False,
+    )
+    timeout_err = APITimeoutError(request=MagicMock())
+    fb_429 = RateLimitError(message="Fallback rate limited", response=MagicMock(status_code=429), body=None)
+
+    gem_503 = RuntimeError("503 UNAVAILABLE")
+    gem_503.code = 503
+    mock_gemini_client = MagicMock()
+    mock_gemini_client.models.generate_content.side_effect = [
+        gem_503,
+        MagicMock(text='{"marks": 4.0, "feedback": "Recovered after Gemini 503 retry"}'),
+    ]
+    provider._gemini_client = mock_gemini_client
+
+    # Primary attempts (2 due to max_retries=2) + OpenRouter fallback attempts (2) = 4 OpenRouter calls, then Gemini (2)
+    with patch.object(
+        provider.client.chat.completions,
+        "create",
+        side_effect=[timeout_err, timeout_err, fb_429, fb_429],
+    ) as mock_or:
+        res, meta = provider.generate_json_with_metadata(
+            prompt="Grade Q1",
+            schema=DummyRubric,
+            model="nvidia/nemotron-3.5-lightning:free",
+            fallback_model="google/gemma-4-31b-it:free",
+        )
+
+    assert mock_or.call_count == 4
+    assert mock_gemini_client.models.generate_content.call_count == 2
+    assert res.marks == 4.0
+    assert meta.status == "fallback_success"
+    assert meta.model_used == "gemini-3.5-flash-lite"
+
+
+def test_both_providers_fail_timeout_and_503_sanitized_message():
+    """Both OpenRouter timeout and persistent Gemini 503 fail cleanly with secret-free error."""
+    provider = LLMProvider(
+        api_key="sk-secret-openrouter-token-123",
+        max_retries=1,
+        base_delay=0.01,
+        gemini_api_key="AQ.secretGeminiKey123",
+        gemini_model="gemini-3.5-flash-lite",
+        gemini_fallback_enabled=True,
+        prefer_gemini_eval=False,
+    )
+    timeout_err = APITimeoutError(request=MagicMock())
+    gem_503 = RuntimeError("503 UNAVAILABLE with key AQ.secretGeminiKey123")
+    gem_503.code = 503
+    mock_gemini_client = MagicMock()
+    mock_gemini_client.models.generate_content.side_effect = gem_503
+    provider._gemini_client = mock_gemini_client
+
+    with patch.object(provider.client.chat.completions, "create", side_effect=[timeout_err, timeout_err]):
+        with pytest.raises(RuntimeError, match="Evaluation failed across both primary and fallback models") as exc_info:
+            provider.generate_json(
+                prompt="Grade Q1",
+                schema=DummyRubric,
+                model="nvidia/nemotron-3.5-lightning:free",
+                fallback_model="google/gemma-4-31b-it:free",
+            )
+    err_str = str(exc_info.value)
+    assert "sk-secret" not in err_str
+    assert "AQ.secretGeminiKey123" not in err_str
+    assert provider.last_metadata.status == "failed"

@@ -3,6 +3,8 @@
  * Automatically attaches JWT Bearer tokens from localStorage.
  */
 
+import { isSupabaseConfigured, supabase } from './supabaseClient';
+
 const TOKEN_KEY = 'ai_evaluator_token';
 const USER_KEY = 'ai_evaluator_user';
 const REMEMBER_EMAIL_KEY = 'ai_evaluator_remember_email';
@@ -287,12 +289,40 @@ export async function listBasketSheets(basketId, { force = false } = {}) {
   return cachedGet(`/api/baskets/${basketId}/sheets`, { ttlMs: 20_000, force });
 }
 
-export async function uploadAnswerSheet(basketId, { file, studentEmail, studentName, rollNumber }) {
+export async function uploadAnswerSheet(
+  basketId,
+  { file, studentEmail, studentName, rollNumber, onStorageWarning }
+) {
+  let pdfUrl = null;
+  if (isSupabaseConfigured && supabase && file) {
+    try {
+      const safeName = (file.name || 'answer_sheet.pdf').replace(/[^a-zA-Z0-9._-]/g, '_');
+      const filePath = `exams/${basketId}/${Date.now()}_${safeName}`;
+      const { error: uploadError } = await supabase.storage
+        .from('answer-sheets')
+        .upload(filePath, file, { contentType: 'application/pdf', upsert: false });
+
+      if (uploadError) {
+        console.warn('Supabase Storage upload skipped:', uploadError.message);
+        if (onStorageWarning) onStorageWarning(uploadError.message);
+      } else {
+        const { data: pubData } = supabase.storage
+          .from('answer-sheets')
+          .getPublicUrl(filePath);
+        pdfUrl = pubData?.publicUrl || null;
+      }
+    } catch (storageErr) {
+      console.warn('Supabase Storage upload error:', storageErr?.message || storageErr);
+      if (onStorageWarning) onStorageWarning(storageErr?.message || 'Supabase Storage unavailable');
+    }
+  }
+
   const formData = new FormData();
   formData.append('file', file);
   if (studentEmail) formData.append('student_email', studentEmail);
   if (studentName) formData.append('student_name', studentName);
   if (rollNumber) formData.append('roll_number', rollNumber);
+  if (pdfUrl) formData.append('pdf_url', pdfUrl);
 
   const data = await apiRequest(`/api/baskets/${basketId}/sheets`, {
     method: 'POST',
@@ -302,15 +332,55 @@ export async function uploadAnswerSheet(basketId, { file, studentEmail, studentN
   return data;
 }
 
+export async function downloadAnswerSheetPdf({ pdfUrl, filename, fetchFallbackBlob }) {
+  const triggerBlobDownload = (blob) => {
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objectUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(objectUrl);
+  };
+
+  if (pdfUrl) {
+    try {
+      const res = await fetch(pdfUrl);
+      if (res.ok) {
+        const blob = await res.blob();
+        triggerBlobDownload(blob);
+        return;
+      }
+    } catch {
+      // Fallback to direct Supabase attachment download URL
+    }
+    const sep = pdfUrl.includes('?') ? '&' : '?';
+    const a = document.createElement('a');
+    a.href = `${pdfUrl}${sep}download=${encodeURIComponent(filename)}`;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    return;
+  }
+
+  if (fetchFallbackBlob) {
+    const blob = await fetchFallbackBlob();
+    triggerBlobDownload(blob);
+  }
+}
+
 export async function getSheetDetail(sheetId, { force = false } = {}) {
   return cachedGet(`/api/sheets/${sheetId}`, { ttlMs: 20_000, force });
 }
 
-export async function fetchSheetPdfBlobUrl(sheetId) {
+export async function fetchSheetPdfBlob(sheetId) {
   const cacheKey = `teacher_pdf_${sheetId}`;
   const cachedBlob = getCachedPdfBlob(cacheKey);
   if (cachedBlob) {
-    return URL.createObjectURL(cachedBlob);
+    return cachedBlob;
   }
   const inflightKey = `/api/sheets/${sheetId}/pdf`;
   let promise = inflightRequests.get(inflightKey);
@@ -326,7 +396,11 @@ export async function fetchSheetPdfBlobUrl(sheetId) {
       });
     inflightRequests.set(inflightKey, promise);
   }
-  const blob = await promise;
+  return promise;
+}
+
+export async function fetchSheetPdfBlobUrl(sheetId) {
+  const blob = await fetchSheetPdfBlob(sheetId);
   return URL.createObjectURL(blob);
 }
 
@@ -335,6 +409,32 @@ export async function digitizeSheet(sheetId) {
   setCachedApiData(`/api/sheets/${sheetId}`, data);
   invalidateCachePrefix(['/api/baskets']);
   return data;
+}
+
+export async function digitizeSheetStream(sheetId, { onEvent, signal } = {}) {
+  const res = await apiRequest(`/api/sheets/${sheetId}/digitize/stream`, {
+    method: 'POST',
+    rawResponse: true,
+    signal,
+  });
+
+  let completedSheet = null;
+  await readSseStream(res, (evt) => {
+    if (onEvent) onEvent(evt);
+    if (evt.event === 'digitization_failed' || evt.event === 'error') {
+      throw new Error(evt.message || evt.error || 'Streaming digitization failed.');
+    }
+    if ((evt.event === 'done' || evt.event === 'digitization_completed') && evt.sheet) {
+      completedSheet = evt.sheet;
+    }
+  });
+
+  if (!completedSheet) {
+    throw new Error('Digitization stream ended before returning final sheet.');
+  }
+  setCachedApiData(`/api/sheets/${sheetId}`, completedSheet);
+  invalidateCachePrefix(['/api/baskets']);
+  return completedSheet;
 }
 
 async function readSseStream(res, onEvent) {

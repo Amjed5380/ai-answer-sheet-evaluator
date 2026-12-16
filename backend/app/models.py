@@ -82,6 +82,7 @@ class AnswerSheet(Base):
     student_name = Column(String(255), nullable=True)
     roll_number = Column(String(100), nullable=True, index=True)
     pdf_path = Column(String(512), nullable=False)
+    pdf_url = Column(String(1024), nullable=True)
     extracted_data = Column(JSONType, nullable=True)  # Full ExtractionResult JSON
     status = Column(String(50), nullable=False, default="uploaded")  # "uploaded", "extracted", "evaluated", "reviewed"
     is_published = Column(Boolean, nullable=False, default=False, server_default=sa.false())

@@ -155,6 +155,10 @@ def _apply_safe_migrations(target_engine) -> None:
             migrations.append(
                 "ALTER TABLE answer_sheets ADD COLUMN IF NOT EXISTS published_at TIMESTAMPTZ NULL"
             )
+        if "pdf_url" not in sheet_cols:
+            migrations.append(
+                "ALTER TABLE answer_sheets ADD COLUMN IF NOT EXISTS pdf_url VARCHAR(1024) NULL"
+            )
 
     if "teacher_overrides" in existing_tables:
         override_cols = {col["name"] for col in inspector.get_columns("teacher_overrides")}

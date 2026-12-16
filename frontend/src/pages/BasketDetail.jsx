@@ -22,7 +22,6 @@ import {
   bulkUnpublishBasket,
   deleteReference,
   deleteSheet,
-  digitizeSheet,
   getBasket,
   getCachedApiData,
   listBasketSheets,
@@ -97,7 +96,8 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet, onOpenSimi
   const [busySheetId, setBusySheetId] = useState(null);
   const [busyAction, setBusyAction] = useState('');
   const [releasingExam, setReleasingExam] = useState(false);
-  const { jobs, startEvaluation } = useEvaluationStore();
+  const [retryEvalSheetId, setRetryEvalSheetId] = useState(null);
+  const { jobs, startEvaluation, startDigitization } = useEvaluationStore();
 
   const loadAll = async ({ force = false } = {}) => {
     const hasWarmCache = Boolean(
@@ -185,12 +185,16 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet, onOpenSimi
     setUploadingSheet(true);
     setError('');
     setBanner('');
+    let storageWarning = '';
     try {
       const created = await uploadAnswerSheet(basketId, {
         file: sheetFile,
         studentEmail: selectedStudentEmail,
         studentName,
         rollNumber,
+        onStorageWarning: (msg) => {
+          storageWarning = msg;
+        },
       });
       setSheets((prev) => [created, ...prev]);
       setSheetFile(null);
@@ -198,7 +202,11 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet, onOpenSimi
       setStudentName('');
       setRollNumber('');
       e.target.reset();
-      setBanner(`Uploaded answer sheet #${created.id}. Click "Evaluate" to digitize & grade.`);
+      setBanner(
+        storageWarning
+          ? `Uploaded answer sheet #${created.id} locally (Supabase bucket warning: ${storageWarning}).`
+          : `Uploaded answer sheet #${created.id}. Click "Evaluate" to digitize & grade.`
+      );
     } catch (err) {
       setError(err.message || 'Failed to upload answer sheet.');
     } finally {
@@ -207,15 +215,19 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet, onOpenSimi
   };
 
   const handleDigitize = async (sheetId) => {
+    if (jobs[sheetId]?.isDigitizing || jobs[sheetId]?.isEvaluating) return;
     setBusySheetId(sheetId);
     setBusyAction('digitizing');
     setError('');
-    setBanner('');
+    setBanner(`Sheet #${sheetId}: Live digitization started. Open the sheet to watch extracted text stream in real time.`);
     try {
-      const updated = await digitizeSheet(sheetId);
-      setSheets((prev) => prev.map((s) => (s.id === sheetId ? updated : s)));
-      setBanner(`Sheet #${sheetId} digitized successfully with Gemini.`);
+      const updated = await startDigitization(sheetId);
+      if (updated) {
+        setSheets((prev) => prev.map((s) => (s.id === sheetId ? updated : s)));
+        setBanner(`Sheet #${sheetId} digitized successfully with Gemini.`);
+      }
     } catch (err) {
+      setBanner('');
       setError(err.message || 'Digitization failed.');
     } finally {
       setBusySheetId(null);
@@ -226,6 +238,7 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet, onOpenSimi
   const handleEvaluate = async (sheetId) => {
     if (jobs[sheetId]?.isEvaluating) return;
     setError('');
+    setRetryEvalSheetId(null);
     setBanner(`Sheet #${sheetId}: Evaluation started. You can open the sheet to inspect content while grading runs.`);
 
     try {
@@ -240,7 +253,9 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet, onOpenSimi
         );
       }
     } catch (err) {
-      setError(err.message || 'Evaluation failed.');
+      setBanner('');
+      setRetryEvalSheetId(sheetId);
+      setError(err.message || 'Evaluation failed. Please retry.');
     }
   };
 
@@ -410,9 +425,21 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet, onOpenSimi
       )}
 
       {error && (
-        <div className="mt-4 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
-          <AlertCircle className="h-4 w-4 shrink-0" />
-          <span>{error}</span>
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>{error}</span>
+          </div>
+          {retryEvalSheetId && (
+            <button
+              type="button"
+              disabled={Boolean(jobs[retryEvalSheetId]?.isEvaluating)}
+              onClick={() => handleEvaluate(retryEvalSheetId)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#800020] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#66001a] disabled:opacity-60"
+            >
+              Retry Evaluation
+            </button>
+          )}
         </div>
       )}
 
@@ -451,81 +478,6 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet, onOpenSimi
               >
                 Upload Mandatory Docs
               </button>
-            </div>
-          )}
-
-          {/* Exam-Level Similarity & Bulk Result Release Bar */}
-          {sheets.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white px-6 py-4 shadow-xs">
-              <div className="flex flex-wrap items-center gap-3">
-                <span
-                  className={`inline-flex items-center rounded-full px-3 py-1 text-xs font-bold ${
-                    RELEASE_BADGE_STYLES[releaseStatus] || RELEASE_BADGE_STYLES.draft
-                  }`}
-                >
-                  Release Status: {RELEASE_BADGE_LABELS[releaseStatus] || releaseStatus}
-                </span>
-                <span className="text-xs text-slate-600">
-                  <strong>{readyReleaseCount}</strong> ready to release &middot;{' '}
-                  <strong>{releasedSheetCount}</strong> released
-                  {(basket?.incomplete_sheet_count || 0) > 0 && (
-                    <> &middot; {basket.incomplete_sheet_count} incomplete</>
-                  )}
-                  {(basket?.unlinked_sheet_count || 0) > 0 && (
-                    <> &middot; {basket.unlinked_sheet_count} unlinked student(s)</>
-                  )}
-                </span>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2.5">
-                {onOpenSimilarity && (
-                  <button
-                    type="button"
-                    disabled={evaluatedSheetCount < 2}
-                    onClick={() => onOpenSimilarity(basketId)}
-                    title={
-                      evaluatedSheetCount < 2
-                        ? 'At least 2 evaluated answer sheets are needed to compare similarity'
-                        : 'Check algorithmic similarity across evaluated papers'
-                    }
-                    className="inline-flex items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <Columns2 className="h-4 w-4" />
-                    Check Answer Similarity
-                    {evaluatedSheetCount < 2 && <span className="text-[10px]">({evaluatedSheetCount}/2)</span>}
-                  </button>
-                )}
-
-                {releasedSheetCount > 0 && (
-                  <button
-                    type="button"
-                    disabled={releasingExam}
-                    onClick={handleBulkUnpublish}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                  >
-                    Withdraw All
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  disabled={releasingExam || readyReleaseCount === 0}
-                  onClick={handleBulkRelease}
-                  title={
-                    readyReleaseCount === 0
-                      ? 'No evaluated & student-linked sheets pending release'
-                      : `Release ${readyReleaseCount} evaluated result(s) to students`
-                  }
-                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {releasingExam ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Send className="h-4 w-4" />
-                  )}
-                  Release to Students{readyReleaseCount > 0 ? ` (${readyReleaseCount})` : ''}
-                </button>
-              </div>
             </div>
           )}
 
@@ -620,8 +572,59 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet, onOpenSimi
 
           {/* Sheets Table */}
           <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs">
-            <div className="border-b border-slate-200 px-6 py-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-6 py-4">
               <h3 className="text-base font-semibold text-slate-900">Submitted Answer Sheets</h3>
+              {sheets.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2.5">
+                  {onOpenSimilarity && (
+                    <button
+                      type="button"
+                      disabled={evaluatedSheetCount < 2}
+                      onClick={() => onOpenSimilarity(basketId)}
+                      title={
+                        evaluatedSheetCount < 2
+                          ? 'At least 2 evaluated answer sheets are needed to compare similarity'
+                          : 'Check algorithmic similarity across evaluated papers'
+                      }
+                      className="inline-flex items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <Columns2 className="h-4 w-4" />
+                      Check Answer Similarity
+                      {evaluatedSheetCount < 2 && <span className="text-[10px]">({evaluatedSheetCount}/2)</span>}
+                    </button>
+                  )}
+
+                  {releasedSheetCount > 0 && (
+                    <button
+                      type="button"
+                      disabled={releasingExam}
+                      onClick={handleBulkUnpublish}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      Withdraw All
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={releasingExam || readyReleaseCount === 0}
+                    onClick={handleBulkRelease}
+                    title={
+                      readyReleaseCount === 0
+                        ? 'No evaluated & student-linked sheets pending release'
+                        : `Release ${readyReleaseCount} evaluated result(s) to students`
+                    }
+                    className="inline-flex items-center gap-2 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {releasingExam ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Send className="h-4 w-4" />
+                    )}
+                    Release to Students{readyReleaseCount > 0 ? ` (${readyReleaseCount})` : ''}
+                  </button>
+                </div>
+              )}
             </div>
             {sheets.length === 0 ? (
               <div className="py-12 text-center text-sm text-slate-500">
@@ -644,9 +647,9 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet, onOpenSimi
                     {sheets.map((sheet) => {
                       const job = jobs[sheet.id];
                       const isEvaluating = Boolean(job?.isEvaluating);
-                      const isDigitizing = busySheetId === sheet.id && busyAction === 'digitizing';
+                      const isDigitizing = Boolean(job?.isDigitizing) || (busySheetId === sheet.id && busyAction === 'digitizing');
                       const isBusy = isEvaluating || isDigitizing;
-                      const displayStatus = isEvaluating ? 'evaluating' : sheet.status;
+                      const displayStatus = isEvaluating ? 'evaluating' : isDigitizing ? 'processing' : sheet.status;
 
                       return (
                         <tr key={sheet.id} className="hover:bg-slate-50/70">
@@ -938,7 +941,7 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet, onOpenSimi
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
                 <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
                   <Layers className="h-4 w-4 text-[#800020]" />
-                  Authoritative Question Paper Hierarchy ({basket.question_paper_structure.questions.length}{' '}
+                  Extracted Question Paper ({basket.question_paper_structure.questions.length}{' '}
                   Question(s))
                 </h3>
                 <span className="rounded-full bg-[#fbf0f2] px-3 py-0.5 text-xs font-bold text-[#800020]">

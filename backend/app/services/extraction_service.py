@@ -2,7 +2,7 @@ import json
 import re
 import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Iterator, Dict, Any
 
 from app.config import settings
 from app.prompts.extraction_prompt import (
@@ -211,6 +211,76 @@ class ExtractionService:
             saved_file=saved_filepath.name if saved_filepath else None,
             warnings=report.warnings,
         )
+
+    def stream_process_pdf(
+        self,
+        pdf_bytes: bytes,
+        filename: str,
+        question_paper_context: Optional[str] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        """
+        Stream question-by-question extracted Answer objects in real time while Gemini processes
+        the PDF, then finalize normalization/validation/repair and yield the final ExtractionResponse.
+        """
+        pdf_meta = PDFService.validate_pdf_bytes(pdf_bytes, filename=filename)
+
+        extraction_result = None
+        usage = TokenUsage()
+        duration = 0.0
+
+        stream_args: Dict[str, Any] = {"pdf_bytes": pdf_bytes, "filename": filename}
+        if question_paper_context:
+            stream_args["question_paper_context"] = question_paper_context
+
+        for ev in self.gemini_service.stream_extract_from_pdf_bytes(**stream_args):
+            if ev.get("event") == "answer":
+                yield {
+                    "event": "digitized_question",
+                    "answer": ev["answer"],
+                    "index": ev.get("index", 1),
+                }
+            elif ev.get("event") == "complete":
+                extraction_result = ev["extraction"]
+                usage = ev["usage"]
+                duration = float(ev.get("duration") or 0.0)
+
+        if extraction_result is None:
+            raise RuntimeError("PDF digitization stream finished without returning extraction results.")
+
+        if extraction_result.student_metadata.total_pages_processed <= 0:
+            extraction_result.student_metadata.total_pages_processed = pdf_meta["page_count"]
+
+        normalize_extraction_result(extraction_result)
+        report = validate_extraction_result(extraction_result)
+        if any(issue.needs_reextract for issue in report.block_issues):
+            duration += self._repair_flagged_blocks(pdf_bytes, extraction_result, report.block_issues)
+            normalize_extraction_result(extraction_result)
+            report = validate_extraction_result(extraction_result, verify_multiline_tables=False)
+            for idx, repaired_ans in enumerate(extraction_result.answers, start=1):
+                yield {
+                    "event": "digitized_question",
+                    "answer": repaired_ans,
+                    "index": idx,
+                    "repaired": True,
+                }
+
+        saved_filepath = self._save_extraction_result(
+            filename=filename,
+            extraction=extraction_result,
+            usage=usage,
+            duration=duration,
+            model=self.gemini_service.model_name,
+        )
+        resp = ExtractionResponse(
+            success=True,
+            model=self.gemini_service.model_name,
+            processing_time_seconds=round(duration, 2),
+            usage=usage,
+            extraction=extraction_result,
+            saved_file=saved_filepath.name if saved_filepath else None,
+            warnings=report.warnings,
+        )
+        yield {"event": "extraction_response", "response": resp}
 
     def _save_extraction_result(
         self,
