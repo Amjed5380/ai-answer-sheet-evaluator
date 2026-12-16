@@ -13,12 +13,13 @@ from app.services.chunking_service import (
     is_scheme_or_key_doc,
 )
 from app.services.gemini_service import GeminiService
+from app.services.pdf_service import PDFService
 from app.services.question_paper_service import (
     chunk_question_paper,
     extract_question_paper,
     map_marking_scheme_to_question_paper,
 )
-from app.services.storage_service import StorageProvider, get_storage_provider
+from app.services.storage_service import StorageProvider, get_storage_provider, upload_pdf_to_supabase
 from app.services.vector_store import VectorStore
 from app.utils.logging_config import logger
 
@@ -102,7 +103,7 @@ class ReferenceService:
             if not is_scheme_or_key_doc(ref.doc_type):
                 continue
             try:
-                raw_bytes = self.storage.read_file(ref.file_path)
+                raw_bytes = PDFService.read_reference_bytes(self.storage, ref)
                 txt = extract_text_from_bytes(ref.file_name, raw_bytes)
                 chroma_doc_id = f"ref_{ref.id}"
                 chunks = chunk_reference_document(
@@ -138,19 +139,21 @@ class ReferenceService:
         doc_type: str,
         filename: str,
         content: bytes,
+        file_url: Optional[str] = None,
     ) -> Tuple[ReferenceDocument, int]:
         """
         Validate, store, process, and index a reference document for an exam basket.
-        Rolls back file & DB changes if indexing fails so stores stay in sync.
+        Rolls back storage & DB changes if indexing fails so stores stay in sync.
         """
         if doc_type not in VALID_DOC_TYPES:
             raise ValueError(
                 f"Invalid doc_type '{doc_type}'. Allowed values: {', '.join(sorted(VALID_DOC_TYPES))}."
             )
 
+        clean_file_url = PDFService.validate_remote_pdf_url(file_url)
         basket = db.query(Basket).filter(Basket.id == basket_id).first()
 
-        # 1. Extract content & validate format before writing to disk/DB
+        # 1. Extract content & validate format before storing
         extracted_qp = None
         structured_payload: Optional[Dict[str, Any]] = None
 
@@ -166,7 +169,18 @@ class ReferenceService:
         else:
             text = extract_text_from_bytes(filename, content)
 
-        # 2. Save raw document via StorageProvider
+        if not clean_file_url and type(self.storage).__name__ != "LocalStorageProvider":
+            category = "question-papers" if is_question_paper_doc(doc_type) else "rubrics"
+            ctype = "application/pdf" if filename.lower().endswith(".pdf") else "text/plain"
+            clean_file_url = upload_pdf_to_supabase(
+                content=content,
+                filename=filename,
+                category=category,
+                exam_id=basket_id,
+                content_type=ctype,
+            )
+
+        # 2. Save transient/key storage handle & PostgreSQL record
         safe_name = _sanitize_filename(filename)
         storage_key = f"baskets/{basket_id}/references/{uuid.uuid4().hex}_{safe_name}"
         saved_path = self.storage.save_file(storage_key, content)
@@ -177,6 +191,8 @@ class ReferenceService:
             doc_type=doc_type,
             file_name=filename,
             file_path=saved_path,
+            file_url=clean_file_url,
+            file_data=content,
             processing_status="processing",
             structured_data=structured_payload,
         )
@@ -198,6 +214,8 @@ class ReferenceService:
                     basket.question_paper_structure = structured_payload
                     basket.question_paper_status = "processed"
                     basket.question_paper_error = None
+                    if clean_file_url:
+                        basket.question_paper_url = clean_file_url
             else:
                 chunks = chunk_reference_document(
                     text=text,
@@ -206,11 +224,14 @@ class ReferenceService:
                     doc_type=doc_type,
                     file_name=filename,
                 )
-                if is_scheme_or_key_doc(doc_type) and basket is not None and basket.question_paper_structure:
-                    mapping_info = map_marking_scheme_to_question_paper(
-                        chunks, basket.question_paper_structure
-                    )
-                    ref_doc.structured_data = mapping_info
+                if is_scheme_or_key_doc(doc_type) and basket is not None:
+                    if clean_file_url:
+                        basket.rubric_url = clean_file_url
+                    if basket.question_paper_structure:
+                        mapping_info = map_marking_scheme_to_question_paper(
+                            chunks, basket.question_paper_structure
+                        )
+                        ref_doc.structured_data = mapping_info
 
             if not chunks:
                 raise ValueError("No indexable chunks were produced from this document.")
@@ -247,6 +268,7 @@ class ReferenceService:
         """Remove reference chunks from Chroma, file from storage, and row from PostgreSQL."""
         chroma_doc_id = f"ref_{ref_doc.id}"
         was_qp = is_question_paper_doc(ref_doc.doc_type)
+        was_scheme = is_scheme_or_key_doc(ref_doc.doc_type)
         basket_id = ref_doc.basket_id
 
         try:
@@ -261,21 +283,27 @@ class ReferenceService:
         db.delete(ref_doc)
         db.flush()
 
-        if was_qp:
+        if was_qp or was_scheme:
             basket = db.query(Basket).filter(Basket.id == basket_id).first()
             if basket is not None:
-                remaining_qp = [
-                    r
-                    for r in db.query(ReferenceDocument).filter(ReferenceDocument.basket_id == basket_id).all()
-                    if is_question_paper_doc(r.doc_type) and r.processing_status == "processed"
-                ]
-                if not remaining_qp:
-                    basket.question_paper_structure = None
-                    basket.question_paper_status = "pending"
-                    basket.question_paper_error = None
-                else:
-                    basket.question_paper_structure = remaining_qp[0].structured_data
-                    basket.question_paper_status = "processed"
+                all_remaining = db.query(ReferenceDocument).filter(ReferenceDocument.basket_id == basket_id).all()
+                if was_qp:
+                    remaining_qp = [
+                        r for r in all_remaining
+                        if is_question_paper_doc(r.doc_type) and r.processing_status == "processed"
+                    ]
+                    if not remaining_qp:
+                        basket.question_paper_structure = None
+                        basket.question_paper_status = "pending"
+                        basket.question_paper_error = None
+                        basket.question_paper_url = None
+                    else:
+                        basket.question_paper_structure = remaining_qp[0].structured_data
+                        basket.question_paper_status = "processed"
+                        basket.question_paper_url = getattr(remaining_qp[0], "file_url", None)
+                if was_scheme:
+                    remaining_schemes = [r for r in all_remaining if is_scheme_or_key_doc(r.doc_type)]
+                    basket.rubric_url = getattr(remaining_schemes[0], "file_url", None) if remaining_schemes else None
 
         db.commit()
         logger.info(f"Deleted reference document id={ref_doc.id} from basket={basket_id}.")

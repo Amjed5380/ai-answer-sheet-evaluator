@@ -1,5 +1,3 @@
-import React from 'react';
-
 export default function ProcessingStatus({ model, step }) {
   return (
     <div className="processing-box">

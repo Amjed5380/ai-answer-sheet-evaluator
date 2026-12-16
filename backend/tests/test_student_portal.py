@@ -758,8 +758,16 @@ def test_student_exam_detail_and_dashboard_expose_pdf_url_with_remote_fallback(p
     assert detail.status_code == 200
     assert detail.json()["pdf_url"] == sample_url
 
-    # Remove local file to simulate viewing from another machine
+    # Verify DB BYTEA serves student PDF cleanly when local file is absent
+    db_pdf = _make_pdf_bytes("DB Stored Student PDF")
+    sheet101.pdf_data = db_pdf
     route_student_service.storage.delete_file(sheet101.pdf_path)
+    pdf_db_res = client.get("/api/student/exams/101/pdf", headers=_auth(tokens["student1"]))
+    assert pdf_db_res.status_code == 200
+    assert pdf_db_res.content == db_pdf
+
+    # Clear pdf_data and verify remote pdf_url httpx fallback also works
+    sheet101.pdf_data = None
     remote_pdf = _make_pdf_bytes("Remote Supabase PDF")
     fake_resp = MagicMock(status_code=200, content=remote_pdf)
     with patch("app.services.pdf_service.httpx.get", return_value=fake_resp):

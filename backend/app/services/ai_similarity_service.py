@@ -1,4 +1,5 @@
 import json
+import re
 from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session
 
@@ -71,13 +72,45 @@ class AISimilarityService:
         return self._llm_provider
 
     @staticmethod
-    def serialize_report(report: SimilarityAIReport) -> SimilarityAIReportResponse:
+    def _clean_text(value: Optional[str]) -> str:
+        """Replace literal escaped newline/tab sequences and collapse excess spacing for clean UI display."""
+        if not value:
+            return ""
+        text = str(value)
+        text = text.replace("\\r\\n", " ").replace("\\n", " ").replace("\\t", " ")
+        text = text.replace("\r\n", " ").replace("\n", " ").replace("\t", " ")
+        text = re.sub(r"\s{2,}", " ", text)
+        return text.strip()
+
+    @classmethod
+    def _clean_report_data(cls, raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        data = dict(raw or {})
+        if "executive_summary" in data:
+            data["executive_summary"] = cls._clean_text(data.get("executive_summary"))
+        if "common_technical_content_note" in data:
+            data["common_technical_content_note"] = cls._clean_text(
+                data.get("common_technical_content_note")
+            )
+        if "final_conclusion" in data:
+            data["final_conclusion"] = cls._clean_text(data.get("final_conclusion"))
+        if "recommendation_for_teacher" in data:
+            data["recommendation_for_teacher"] = cls._clean_text(
+                data.get("recommendation_for_teacher")
+            )
+        for key in ("exact_matching_passages", "differences", "shared_mistakes", "potential_copying_indicators"):
+            if isinstance(data.get(key), list):
+                cleaned_items = [cls._clean_text(x) for x in data[key] if cls._clean_text(x)]
+                data[key] = cleaned_items[:4]
+        return data
+
+    @classmethod
+    def serialize_report(cls, report: SimilarityAIReport) -> SimilarityAIReportResponse:
         return SimilarityAIReportResponse(
             id=report.id,
             comparison_id=report.comparison_id,
             classification=report.classification,
             confidence=round(float(report.confidence or 0.0), 3),
-            report_data=dict(report.report_data or {}),
+            report_data=cls._clean_report_data(report.report_data),
             model_audit=report.model_audit,
             created_at=report.created_at,
         )
@@ -135,7 +168,7 @@ class AISimilarityService:
             system_prompt=AI_SIMILARITY_SYSTEM_PROMPT,
         )
 
-        report_dict = report_out.model_dump()
+        report_dict = self._clean_report_data(report_out.model_dump())
         audit_dict = {
             "primary_model": meta.primary_model,
             "fallback_model": meta.fallback_model,

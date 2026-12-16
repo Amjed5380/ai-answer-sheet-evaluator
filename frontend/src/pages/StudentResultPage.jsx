@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -15,14 +15,16 @@ import {
   X,
 } from 'lucide-react';
 import ExamTutorChat from '../components/ExamTutorChat';
-import PDFViewer from '../components/PDFViewer';
 import StudentQuestionEvaluationCard from '../components/StudentQuestionEvaluationCard';
+
+const PDFViewer = lazy(() => import('../components/PDFViewer'));
 import {
   downloadAnswerSheetPdf,
   fetchStudentExamPdfBlob,
   getCachedApiData,
   getStudentExamDetail,
 } from '../services/api';
+import { getPdfFallbackMessage, isValidRemotePdfUrl } from '../services/supabaseStorage';
 
 function formatDate(isoStr) {
   if (!isoStr) return '—';
@@ -70,7 +72,7 @@ export default function StudentResultPage({ sheetId, onBack }) {
         if (active) setLoading(false);
       }
 
-      if (active && detail && !detail.pdf_url) {
+      if (active && detail && !isValidRemotePdfUrl(detail.pdf_url)) {
         try {
           const blob = await fetchStudentExamPdfBlob(sheetId, { download: false });
           const url = URL.createObjectURL(blob);
@@ -81,7 +83,7 @@ export default function StudentResultPage({ sheetId, onBack }) {
           createdUrl = url;
           setPdfBlobUrl(url);
         } catch (pdfErr) {
-          if (active) setPdfError(pdfErr.message || 'Original PDF is unavailable.');
+          if (active) setPdfError(pdfErr.message || getPdfFallbackMessage(detail.pdf_url));
         }
       }
     }
@@ -93,12 +95,13 @@ export default function StudentResultPage({ sheetId, onBack }) {
     };
   }, [sheetId]);
 
-  const activePdfUrl = exam?.pdf_url || pdfBlobUrl;
+  const remotePdfUrl = isValidRemotePdfUrl(exam?.pdf_url) ? exam.pdf_url : null;
+  const activePdfUrl = remotePdfUrl || pdfBlobUrl;
 
   const handleDownloadPdf = async () => {
     try {
       await downloadAnswerSheetPdf({
-        pdfUrl: exam?.pdf_url,
+        pdfUrl: remotePdfUrl,
         filename: `answer_sheet_${sheetId}.pdf`,
         fetchFallbackBlob: () => fetchStudentExamPdfBlob(sheetId, { download: true }),
       });
@@ -372,15 +375,24 @@ export default function StudentResultPage({ sheetId, onBack }) {
             </div>
             <div className="flex-1 overflow-hidden">
               {activePdfUrl ? (
-                <PDFViewer
-                  fileUrl={activePdfUrl}
-                  onDownload={handleDownloadPdf}
-                  downloadLabel="Download Answer Sheet"
-                />
+                <Suspense
+                  fallback={
+                    <div className="flex h-full items-center justify-center text-sm text-slate-500">
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin text-[#800020]" />
+                      Loading PDF viewer...
+                    </div>
+                  }
+                >
+                  <PDFViewer
+                    fileUrl={activePdfUrl}
+                    onDownload={handleDownloadPdf}
+                    downloadLabel="Download Answer Sheet"
+                  />
+                </Suspense>
               ) : (
                 <div className="flex h-full flex-col items-center justify-center p-6 text-center text-sm text-slate-500">
                   <FileText className="mb-2 h-8 w-8 text-slate-300" />
-                  <p>{pdfError || 'Original PDF preview is unavailable.'}</p>
+                  <p>{pdfError || getPdfFallbackMessage(exam?.pdf_url)}</p>
                 </div>
               )}
             </div>

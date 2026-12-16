@@ -342,3 +342,35 @@ def test_side_by_side_png_rbac_and_isolated_ai_investigation(sim_env):
     assert ai_cached.status_code == 200
     assert ai_cached.json()["id"] == ai_json["id"]
     assert mock_llm.generate_json_with_metadata.call_count == 1
+
+
+def test_ai_similarity_cleans_escaped_newlines_and_caps_bullets():
+    from app.models import SimilarityAIReport
+    from app.services.ai_similarity_service import AISimilarityService
+
+    raw = SimilarityAIReport(
+        id=99,
+        comparison_id=10,
+        classification="inconclusive",
+        confidence=0.65,
+        report_data={
+            "executive_summary": "Both used similar code.\\n\\nCheck page 2.",
+            "exact_matching_passages": [
+                "for i in range(5):\\n  print(i)",
+                "Point 2",
+                "Point 3",
+                "Point 4",
+                "Point 5 overflow",
+            ],
+            "differences": ["Diff 1\\tline", "Diff 2", "Diff 3", "Diff 4", "Diff 5"],
+            "final_conclusion": "",
+            "recommendation_for_teacher": "",
+        },
+    )
+    res = AISimilarityService.serialize_report(raw)
+    assert "\\n" not in res.report_data["executive_summary"]
+    assert len(res.report_data["exact_matching_passages"]) == 4
+    assert "\\n" not in res.report_data["exact_matching_passages"][0]
+    assert len(res.report_data["differences"]) == 4
+    assert "\\t" not in res.report_data["differences"][0]
+

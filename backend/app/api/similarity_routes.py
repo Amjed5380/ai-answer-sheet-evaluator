@@ -165,14 +165,3 @@ def trigger_ai_similarity_investigation(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"AI similarity investigation failed: {str(e)[:240]}",
         )
-
-
-@router.get("/similarity/comparisons/{comparison_id}/investigation", response_model=Optional[SimilarityAIReportResponse])
-def get_saved_ai_similarity_report(
-    comparison_id: int,
-    db: Session = Depends(get_db),
-    teacher: User = Depends(require_teacher),
-):
-    """Retrieve the cached AI similarity investigation report for a student pair without invoking the LLM."""
-    comp = _get_owned_comparison(db, comparison_id, teacher)
-    return ai_similarity_service.get_existing_report(db, comp.id)

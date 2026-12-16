@@ -2,7 +2,6 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Set, Tuple
 
 from app.schemas import (
-    Answer,
     ContentBlock,
     ExtractionResult,
     LogicalPointRow,

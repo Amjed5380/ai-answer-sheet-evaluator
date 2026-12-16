@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { memo } from 'react';
 import {
   AlertTriangle,
   Bot,
@@ -25,7 +25,7 @@ function getStatusPillClasses(evalStatus) {
   return 'border-rose-200 bg-rose-50 text-rose-700';
 }
 
-export default function StudentQuestionEvaluationCard({ question, onAskTutor }) {
+const StudentQuestionEvaluationCard = memo(function StudentQuestionEvaluationCard({ question, onAskTutor }) {
   const {
     question_label,
     question_text,
@@ -375,4 +375,6 @@ export default function StudentQuestionEvaluationCard({ question, onAskTutor }) 
       )}
     </div>
   );
-}
+});
+
+export default StudentQuestionEvaluationCard;

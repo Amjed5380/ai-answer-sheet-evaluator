@@ -31,7 +31,7 @@ from app.services.question_paper_service import (
     canonicalize_question_key,
     format_question_paper_context,
 )
-from app.services.storage_service import StorageProvider, get_storage_provider
+from app.services.storage_service import StorageProvider, get_storage_provider, upload_pdf_to_supabase
 from app.services.vector_store import VectorStore
 from app.utils.logging_config import logger
 
@@ -426,13 +426,7 @@ class EvaluationService:
         Supabase public pdf_url) in PostgreSQL.
         """
         PDFService.validate_pdf_bytes(pdf_bytes, filename=filename)
-
-        clean_pdf_url: Optional[str] = None
-        if pdf_url is not None and pdf_url.strip():
-            candidate = pdf_url.strip()
-            if not candidate.startswith(("http://", "https://")):
-                raise ValueError("pdf_url must be a valid http(s) URL.")
-            clean_pdf_url = candidate
+        clean_pdf_url = PDFService.validate_remote_pdf_url(pdf_url)
 
         resolved_student: Optional[User] = None
         if student_id is not None:
@@ -449,6 +443,15 @@ class EvaluationService:
             if resolved_student is None:
                 raise ValueError(f"No registered student account found with email '{norm_email}'.")
 
+        if not clean_pdf_url and isinstance(self.storage, StorageProvider) and type(self.storage).__name__ != "LocalStorageProvider":
+            clean_pdf_url = upload_pdf_to_supabase(
+                content=pdf_bytes,
+                filename=filename,
+                category="answer-sheets",
+                exam_id=basket_id,
+                student_id=resolved_student.id if resolved_student else "unassigned",
+            )
+
         final_name = (student_name or "").strip() or (resolved_student.name if resolved_student else None)
         final_roll = (roll_number or "").strip() or None
 
@@ -463,6 +466,7 @@ class EvaluationService:
             roll_number=final_roll,
             pdf_path=saved_path,
             pdf_url=clean_pdf_url,
+            pdf_data=pdf_bytes,
             status="uploaded",
         )
         db.add(sheet)
@@ -483,9 +487,7 @@ class EvaluationService:
     def _prepare_digitization_context(
         self, db: Optional[Session], sheet: AnswerSheet
     ) -> Tuple[bytes, str, Optional[Dict[str, Any]], Optional[str]]:
-        pdf_bytes = PDFService.read_pdf_with_fallback(
-            self.storage, sheet.pdf_path, getattr(sheet, "pdf_url", None)
-        )
+        pdf_bytes = PDFService.read_sheet_pdf(self.storage, sheet)
         filename = sheet.pdf_path.rsplit("/", 1)[-1] if sheet.pdf_path else f"sheet_{sheet.id}.pdf"
 
         qp_structure = None
@@ -706,7 +708,7 @@ class EvaluationService:
                 continue
 
             try:
-                raw_bytes = self.storage.read_file(ref.file_path)
+                raw_bytes = PDFService.read_reference_bytes(self.storage, ref)
                 extracted_txt = extract_text_from_bytes(ref.file_name, raw_bytes)
                 new_chunks = chunk_reference_document(
                     text=extracted_txt,

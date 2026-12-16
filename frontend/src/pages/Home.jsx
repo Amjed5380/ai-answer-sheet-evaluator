@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { Suspense, lazy, useState, useEffect } from 'react';
 import {
   FileText,
   Sparkles,
@@ -8,11 +8,14 @@ import {
   Layers,
 } from 'lucide-react';
 import PDFUploader from '../components/PDFUploader';
-import PDFViewer from '../components/PDFViewer';
 import ExtractionResults from '../components/ExtractionResults';
 import ProcessingStatus from '../components/ProcessingStatus';
 import TokenUsage from '../components/TokenUsage';
+
+const PDFViewer = lazy(() => import('../components/PDFViewer'));
 import { checkHealth, extractPDF } from '../services/extractionApi';
+import { downloadAnswerSheetPdf, getStoredUser } from '../services/api';
+import { PDF_CATEGORIES, isValidRemotePdfUrl, uploadPdfToSupabase } from '../services/supabaseStorage';
 
 export default function Home() {
   const [health, setHealth] = useState({
@@ -23,6 +26,7 @@ export default function Home() {
   });
 
   const [selectedFile, setSelectedFile] = useState(null);
+  const [remotePdfUrl, setRemotePdfUrl] = useState(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [processingStep, setProcessingStep] = useState('');
   const [extractionResponse, setExtractionResponse] = useState(null);
@@ -44,14 +48,26 @@ export default function Home() {
     }
   };
 
-  const handleFileSelected = (file) => {
+  const currentUserId = getStoredUser()?.id || 'guest';
+
+  const handleFileSelected = async (file) => {
     setSelectedFile(file);
+    setRemotePdfUrl(null);
     setExtractionResponse(null);
     setError(null);
+    if (file) {
+      const up = await uploadPdfToSupabase(file, PDF_CATEGORIES.QUICK_EXTRACTOR, {
+        userId: currentUserId,
+      }).catch(() => null);
+      if (up?.publicUrl && isValidRemotePdfUrl(up.publicUrl)) {
+        setRemotePdfUrl(up.publicUrl);
+      }
+    }
   };
 
   const handleRemoveFile = () => {
     setSelectedFile(null);
+    setRemotePdfUrl(null);
     setExtractionResponse(null);
     setError(null);
   };
@@ -64,7 +80,13 @@ export default function Home() {
     setProcessingStep('Sending complete PDF document in a single request to Gemini...');
 
     try {
-      const response = await extractPDF(selectedFile);
+      const response = await extractPDF(selectedFile, {
+        pdfUrl: remotePdfUrl,
+        userId: currentUserId,
+      });
+      if (response?.pdf_url && isValidRemotePdfUrl(response.pdf_url)) {
+        setRemotePdfUrl(response.pdf_url);
+      }
       setExtractionResponse(response);
       setMobileTab('results');
     } catch (err) {
@@ -248,7 +270,22 @@ export default function Home() {
                   </span>
                 </div>
                 <div style={{ flex: 1, minHeight: 0 }}>
-                  <PDFViewer file={selectedFile} />
+                  <Suspense fallback={<div style={{ padding: '2rem', textAlign: 'center', fontSize: '0.85rem', color: 'var(--text-muted)' }}>Loading PDF viewer...</div>}>
+                    <PDFViewer
+                      fileUrl={isValidRemotePdfUrl(remotePdfUrl) ? remotePdfUrl : null}
+                      file={isValidRemotePdfUrl(remotePdfUrl) ? null : selectedFile}
+                      onDownload={
+                        isValidRemotePdfUrl(remotePdfUrl)
+                          ? () =>
+                              downloadAnswerSheetPdf({
+                                pdfUrl: remotePdfUrl,
+                                filename: selectedFile?.name || 'answer_sheet.pdf',
+                              })
+                          : undefined
+                      }
+                      downloadLabel="Download PDF"
+                    />
+                  </Suspense>
                 </div>
               </div>
 
@@ -270,7 +307,7 @@ export default function Home() {
                   ) : extractionResponse ? (
                     <ExtractionResults
                       extractionResult={extractionResponse.extraction}
-                      filename={extractionResponse.saved_file || selectedFile.name.replace(/\.pdf$/i, '.json')}
+                      filename={selectedFile.name.replace(/\.pdf$/i, '.json')}
                     />
                   ) : (
                     <div style={{

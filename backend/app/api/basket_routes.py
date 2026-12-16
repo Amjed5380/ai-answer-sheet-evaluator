@@ -1,10 +1,11 @@
-from typing import List
+from typing import List, Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
-from sqlalchemy.orm import Session
+from fastapi.responses import Response
+from sqlalchemy.orm import Session, defer, selectinload
 
 from app.api.dependencies import require_teacher
 from app.database import get_db
-from app.models import Basket, ReferenceDocument, User
+from app.models import AnswerSheet, Basket, ReferenceDocument, User
 from app.schemas import (
     BasketCreateRequest,
     BasketResponse,
@@ -17,6 +18,7 @@ from app.services.chunking_service import (
     is_question_paper_doc,
     is_scheme_or_key_doc,
 )
+from app.services.pdf_service import PDFService
 from app.services.reference_service import ReferenceService
 from app.utils.logging_config import logger
 
@@ -24,9 +26,26 @@ router = APIRouter(prefix="/api/baskets", tags=["Teacher Exam Baskets & Referenc
 reference_service = ReferenceService()
 
 
-def _get_owned_basket(db: Session, basket_id: int, teacher: User) -> Basket:
+def _basket_summary_options():
+    return (
+        selectinload(Basket.reference_documents).defer(ReferenceDocument.structured_data),
+        selectinload(Basket.answer_sheets)
+        .defer(AnswerSheet.extracted_data)
+        .selectinload(AnswerSheet.evaluations),
+    )
+
+
+def _get_owned_basket(
+    db: Session,
+    basket_id: int,
+    teacher: User,
+    eager_summary: bool = False,
+) -> Basket:
     """Fetch a basket and verify the authenticated teacher owns it."""
-    basket = db.query(Basket).filter(Basket.id == basket_id).first()
+    query = db.query(Basket)
+    if eager_summary and hasattr(query, "options"):
+        query = query.options(*_basket_summary_options())
+    basket = query.filter(Basket.id == basket_id).first()
     if basket is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -109,6 +128,8 @@ def _to_basket_response(basket: Basket) -> BasketResponse:
         has_additional_notes=has_notes,
         question_paper_status=qp_status,
         question_paper_error=getattr(basket, "question_paper_error", None),
+        question_paper_url=getattr(basket, "question_paper_url", None),
+        rubric_url=getattr(basket, "rubric_url", None),
         question_paper_structure=qp_struct,
         release_status=rel["release_status"],
         ready_to_release_count=rel["ready_to_release_count"],
@@ -144,9 +165,11 @@ def list_baskets(
     teacher: User = Depends(require_teacher),
 ):
     """List all exam baskets created by the logged-in teacher."""
+    query = db.query(Basket)
+    if hasattr(query, "options"):
+        query = query.options(*_basket_summary_options())
     baskets = (
-        db.query(Basket)
-        .filter(Basket.created_by == teacher.id)
+        query.filter(Basket.created_by == teacher.id)
         .order_by(Basket.created_at.desc())
         .all()
     )
@@ -160,7 +183,7 @@ def get_basket(
     teacher: User = Depends(require_teacher),
 ):
     """Get details of a specific exam basket."""
-    basket = _get_owned_basket(db, basket_id, teacher)
+    basket = _get_owned_basket(db, basket_id, teacher, eager_summary=True)
     return _to_basket_response(basket)
 
 
@@ -212,6 +235,7 @@ async def upload_reference_document(
         description="question_paper, marking_scheme_answer_key, or additional_notes (legacy aliases also accepted)",
     ),
     file: UploadFile = File(...),
+    file_url: Optional[str] = Form(default=None),
     db: Session = Depends(get_db),
     teacher: User = Depends(require_teacher),
 ):
@@ -237,6 +261,7 @@ async def upload_reference_document(
             doc_type=doc_type,
             filename=filename,
             content=content,
+            file_url=file_url,
         )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
@@ -290,3 +315,33 @@ def delete_reference_document(
         )
     reference_service.delete_reference(db, ref_doc)
     return {"message": f"Reference document {doc_id} deleted successfully."}
+
+
+@router.get("/{basket_id}/references/{doc_id}/pdf")
+def get_reference_document_pdf(
+    basket_id: int,
+    doc_id: int,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_teacher),
+):
+    """Fallback endpoint serving stored reference PDF bytes when legacy record has no public cloud file_url."""
+    _get_owned_basket(db, basket_id, teacher)
+    ref_doc = (
+        db.query(ReferenceDocument)
+        .filter(ReferenceDocument.id == doc_id, ReferenceDocument.basket_id == basket_id)
+        .first()
+    )
+    if ref_doc is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Reference document {doc_id} not found in basket {basket_id}.",
+        )
+    try:
+        raw_bytes = PDFService.read_reference_bytes(reference_service.storage, ref_doc)
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Stored reference file could not be found.",
+        )
+    media_type = "application/pdf" if (ref_doc.file_name or "").lower().endswith(".pdf") else "text/plain"
+    return Response(content=raw_bytes, media_type=media_type)

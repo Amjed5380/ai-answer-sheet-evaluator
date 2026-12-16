@@ -1,13 +1,14 @@
-import os
-from pathlib import Path
-from fastapi import APIRouter, UploadFile, File, HTTPException, status
-from fastapi.responses import FileResponse
-from typing import List, Dict, Any
+from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException, status
+from typing import Optional
+from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.database import get_db
+from app.models import QuickExtraction
 from app.schemas import ExtractionResponse, HealthResponse
-from app.services.pdf_service import PDFValidationError
+from app.services.pdf_service import PDFService, PDFValidationError
 from app.services.extraction_service import ExtractionService
+from app.services.storage_service import upload_pdf_to_supabase
 from app.utils.retry import GeminiExtractionError
 from app.utils.logging_config import logger
 
@@ -29,10 +30,15 @@ def health_check():
     )
 
 @router.post("/extract", response_model=ExtractionResponse)
-async def extract_answer_sheet(file: UploadFile = File(...)):
+async def extract_answer_sheet(
+    file: UploadFile = File(...),
+    pdf_url: Optional[str] = Form(default=None),
+    user_id: Optional[str] = Form(default=None),
+    db: Session = Depends(get_db),
+):
     """
-    Accepts one scanned student answer-sheet PDF, sends the entire document
-    to Gemini in a single model request, and returns verbatim extracted JSON.
+    Accepts one scanned student answer-sheet PDF, uploads/persists its URL in Supabase/PostgreSQL,
+    sends the document to Gemini in a single model request, and returns verbatim extracted JSON.
     """
     # Quick content-type or filename check
     filename = file.filename or "uploaded.pdf"
@@ -41,6 +47,11 @@ async def extract_answer_sheet(file: UploadFile = File(...)):
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Uploaded file '{filename}' is not a PDF. Only PDF files are supported."
         )
+
+    try:
+        clean_pdf_url = PDFService.validate_remote_pdf_url(pdf_url)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
     try:
         pdf_bytes = await file.read()
@@ -53,6 +64,31 @@ async def extract_answer_sheet(file: UploadFile = File(...)):
 
     try:
         response = extraction_service.process_pdf(pdf_bytes=pdf_bytes, filename=filename)
+        if not clean_pdf_url:
+            clean_pdf_url = upload_pdf_to_supabase(
+                content=pdf_bytes,
+                filename=filename,
+                category="quick-extractor",
+                user_id=user_id or "guest",
+            )
+        response.pdf_url = clean_pdf_url
+
+        try:
+            record = QuickExtraction(
+                file_name=filename,
+                pdf_url=clean_pdf_url,
+                pdf_data=pdf_bytes,
+                model=response.model,
+                processing_time_seconds=response.processing_time_seconds,
+                usage_data=response.usage.model_dump() if response.usage else None,
+                extraction_data=response.extraction.model_dump(),
+            )
+            db.add(record)
+            db.commit()
+        except Exception as db_err:
+            db.rollback()
+            logger.debug(f"QuickExtraction DB record save skipped: {db_err}")
+
         return response
     except PDFValidationError as pve:
         logger.warning(f"PDF validation error for '{filename}': {pve}")
@@ -72,37 +108,3 @@ async def extract_answer_sheet(file: UploadFile = File(...)):
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"An error occurred while processing the answer sheet: {str(e)}"
         )
-
-@router.get("/results", response_model=List[Dict[str, Any]])
-def list_saved_results():
-    """
-    Lists previously saved extraction result files from the output directory.
-    """
-    settings.ensure_output_dir()
-    results = []
-    for item in sorted(settings.OUTPUT_DIR.glob("*.json"), key=os.path.getmtime, reverse=True):
-        results.append({
-            "filename": item.name,
-            "size_bytes": item.stat().st_size,
-            "modified_at": os.path.getmtime(item)
-        })
-    return results
-
-@router.get("/results/{filename}")
-def download_saved_result(filename: str):
-    """
-    Downloads or views a previously saved extraction JSON file.
-    """
-    # Prevent directory traversal
-    clean_filename = Path(filename).name
-    target_path = settings.OUTPUT_DIR / clean_filename
-    if not target_path.is_file():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Saved result '{clean_filename}' was not found."
-        )
-    return FileResponse(
-        path=target_path,
-        media_type="application/json",
-        filename=clean_filename
-    )

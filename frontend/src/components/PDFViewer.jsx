@@ -9,15 +9,24 @@ import {
   ChevronLeft,
   ChevronRight,
 } from 'lucide-react';
+import { getPdfFallbackMessage, isLegacyLocalPdfUrl } from '../services/supabaseStorage';
 
-export default function PDFViewer({ file, fileUrl, onDownload, downloadLabel = 'Download PDF' }) {
+export default function PDFViewer({
+  file,
+  fileUrl,
+  onDownload,
+  downloadLabel = 'Download PDF',
+  fallbackMessage = '',
+}) {
   const [zoom, setZoom] = useState(100);
   const [page, setPage] = useState(1);
   const [currentUrl, setCurrentUrl] = useState(null);
 
+  const isLegacyLocal = Boolean(fileUrl && !fileUrl.startsWith('blob:') && isLegacyLocalPdfUrl(fileUrl));
+
   useEffect(() => {
     setPage(1);
-    if (fileUrl) {
+    if (fileUrl && !isLegacyLocal) {
       setCurrentUrl(fileUrl);
     } else if (file) {
       const url = URL.createObjectURL(file);
@@ -26,7 +35,7 @@ export default function PDFViewer({ file, fileUrl, onDownload, downloadLabel = '
     } else {
       setCurrentUrl(null);
     }
-  }, [file, fileUrl]);
+  }, [file, fileUrl, isLegacyLocal]);
 
   const handleZoomIn = () => setZoom((prev) => Math.min(prev + 15, 200));
   const handleZoomOut = () => setZoom((prev) => Math.max(prev - 15, 60));
@@ -35,10 +44,11 @@ export default function PDFViewer({ file, fileUrl, onDownload, downloadLabel = '
   const handleNextPage = () => setPage((p) => p + 1);
 
   if (!currentUrl) {
+    const notice = fallbackMessage || (fileUrl ? getPdfFallbackMessage(fileUrl) : 'No PDF Loaded');
     return (
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', color: 'var(--text-muted)' }}>
+      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100%', padding: '1.5rem', textAlign: 'center', color: 'var(--text-muted)' }}>
         <FileText size={28} />
-        <span style={{ marginLeft: '0.5rem' }}>No PDF Loaded</span>
+        <span style={{ marginTop: '0.5rem', fontSize: '0.85rem', maxWidth: '340px' }}>{notice}</span>
       </div>
     );
   }

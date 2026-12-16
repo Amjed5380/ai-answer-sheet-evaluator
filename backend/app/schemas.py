@@ -360,6 +360,7 @@ class ExtractionResponse(BaseModel):
     processing_time_seconds: float
     usage: TokenUsage
     extraction: ExtractionResult
+    pdf_url: Optional[str] = None
     saved_file: Optional[str] = None
     warnings: List[str] = Field(default_factory=list)
 
@@ -573,6 +574,8 @@ class BasketResponse(BaseModel):
     has_additional_notes: bool = False
     question_paper_status: str = "pending"
     question_paper_error: Optional[str] = None
+    question_paper_url: Optional[str] = None
+    rubric_url: Optional[str] = None
     question_paper_structure: Optional[Dict[str, Any]] = None
     release_status: Literal["draft", "ready_to_release", "released"] = "draft"
     ready_to_release_count: int = 0
@@ -589,6 +592,7 @@ class ReferenceDocumentResponse(BaseModel):
     doc_type: str
     file_name: str
     file_path: str
+    file_url: Optional[str] = None
     processing_status: str = "processed"
     structured_data: Optional[Dict[str, Any]] = None
     error_message: Optional[str] = None
@@ -763,8 +767,8 @@ class AISimilarityReportOutput(BaseModel):
     differences: List[str] = Field(default_factory=list)
     common_technical_content_note: str = ""
     potential_copying_indicators: List[str] = Field(default_factory=list)
-    final_conclusion: str
-    recommendation_for_teacher: str
+    final_conclusion: str = ""
+    recommendation_for_teacher: str = ""
 
 
 class SimilarityAIReportResponse(BaseModel):

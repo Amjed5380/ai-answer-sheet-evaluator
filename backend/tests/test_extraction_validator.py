@@ -160,9 +160,6 @@ def test_validator_flags_merged_java_q1_table_and_targeted_repair_fixes_it(tmp_p
     mock_gemini.extract_from_pdf_bytes.return_value = (initial_extraction, usage, 1.0, 0)
     mock_gemini.extract_structured_from_image.return_value = (repaired_table, usage, 0.5, 0)
 
-    from app.config import settings
-    monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path)
-
     svc = ExtractionService(gemini_service=mock_gemini)
     resp = svc.process_pdf(_make_pdf_bytes(3), "java_assignment.pdf")
 
@@ -412,9 +409,6 @@ def test_compact_gemini_schemas_compile_and_repair_cleanly(tmp_path, monkeypatch
     usage = TokenUsage(input_tokens=100, output_tokens=50, total_tokens=150)
     mock_gemini.extract_from_pdf_bytes.return_value = (canon, usage, 1.0, 0)
     mock_gemini.extract_structured_from_image.return_value = (repaired, usage, 0.5, 0)
-
-    from app.config import settings
-    monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path)
 
     svc = ExtractionService(gemini_service=mock_gemini)
     resp = svc.process_pdf(_make_pdf_bytes(1), "compact_test.pdf")

@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 import re
 from typing import Any, Dict, List, Optional, Tuple
 from fastapi import HTTPException, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer, joinedload, selectinload
 
 from app.models import AnswerSheet, Basket, Evaluation, TeacherOverride, User
 from app.schemas import (
@@ -234,12 +234,19 @@ class StudentService:
         sheet_id: int,
         student: User,
         require_published: bool = True,
+        eager_details: bool = False,
     ) -> AnswerSheet:
         """
         Verify AnswerSheet exists, belongs to the authenticated student,
         and (when require_published=True) has been explicitly released by the teacher.
         """
-        sheet = db.query(AnswerSheet).filter(AnswerSheet.id == sheet_id).first()
+        query = db.query(AnswerSheet)
+        if eager_details and hasattr(query, "options"):
+            query = query.options(
+                joinedload(AnswerSheet.basket),
+                selectinload(AnswerSheet.evaluations).selectinload(Evaluation.overrides),
+            )
+        sheet = query.filter(AnswerSheet.id == sheet_id).first()
         if sheet is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -321,20 +328,31 @@ class StudentService:
 
     def list_student_exams(self, db: Session, student: User) -> List[StudentExamItem]:
         """List all examination sheets linked to the authenticated student."""
+        query = db.query(AnswerSheet)
+        if hasattr(query, "options"):
+            query = query.options(
+                defer(AnswerSheet.extracted_data),
+                joinedload(AnswerSheet.basket),
+                selectinload(AnswerSheet.evaluations)
+                .defer(Evaluation.step_breakdown)
+                .selectinload(Evaluation.overrides),
+            )
         sheets = (
-            db.query(AnswerSheet)
-            .filter(AnswerSheet.student_id == student.id)
+            query.filter(AnswerSheet.student_id == student.id)
             .order_by(AnswerSheet.created_at.desc())
             .all()
         )
         basket_cache: Dict[int, Optional[Basket]] = {}
         items: List[StudentExamItem] = []
         for s in sheets:
-            if s.basket_id not in basket_cache:
-                basket_cache[s.basket_id] = (
-                    db.query(Basket).filter(Basket.id == s.basket_id).first()
-                )
-            items.append(self._build_exam_item(db, s, basket_cache[s.basket_id]))
+            basket = getattr(s, "basket", None)
+            if basket is None:
+                if s.basket_id not in basket_cache:
+                    basket_cache[s.basket_id] = (
+                        db.query(Basket).filter(Basket.id == s.basket_id).first()
+                    )
+                basket = basket_cache[s.basket_id]
+            items.append(self._build_exam_item(db, s, basket))
         return items
 
     def get_dashboard(self, db: Session, student: User) -> StudentDashboardResponse:
@@ -536,8 +554,10 @@ class StudentService:
         self, db: Session, sheet_id: int, student: User
     ) -> StudentExamDetailResponse:
         """Return complete released examination detail for the authenticated student."""
-        sheet = self.get_owned_sheet(db, sheet_id, student, require_published=True)
-        basket = db.query(Basket).filter(Basket.id == sheet.basket_id).first()
+        sheet = self.get_owned_sheet(
+            db, sheet_id, student, require_published=True, eager_details=True
+        )
+        basket = getattr(sheet, "basket", None) or db.query(Basket).filter(Basket.id == sheet.basket_id).first()
         evals = list(sheet.evaluations or [])
         qp_struct = getattr(basket, "question_paper_structure", None) if basket is not None else None
         total_awarded, total_max, official_total, _, has_overrides = compute_sheet_totals(
@@ -605,9 +625,7 @@ class StudentService:
         """
         sheet = self.get_owned_sheet(db, sheet_id, student, require_published=True)
         try:
-            pdf_bytes = PDFService.read_pdf_with_fallback(
-                self.storage, sheet.pdf_path, getattr(sheet, "pdf_url", None)
-            )
+            pdf_bytes = PDFService.read_sheet_pdf(self.storage, sheet)
         except FileNotFoundError:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

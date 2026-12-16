@@ -3,19 +3,20 @@
  * Automatically attaches JWT Bearer tokens from localStorage.
  */
 
-import { isSupabaseConfigured, supabase } from './supabaseClient';
+import { PDF_CATEGORIES, uploadPdfToSupabase } from './supabaseStorage';
 
 const TOKEN_KEY = 'ai_evaluator_token';
 const USER_KEY = 'ai_evaluator_user';
 const REMEMBER_EMAIL_KEY = 'ai_evaluator_remember_email';
 
-const DEFAULT_CACHE_TTL_MS = 20_000;
+const DEFAULT_CACHE_TTL_MS = 120_000;
+const MAX_RESPONSE_CACHE = 120;
 const MAX_PDF_BLOB_CACHE = 12;
 const responseCache = new Map();
 const inflightRequests = new Map();
 const pdfBlobCache = new Map();
 
-export function clearApiCaches() {
+function clearApiCaches() {
   responseCache.clear();
   inflightRequests.clear();
   pdfBlobCache.clear();
@@ -27,6 +28,12 @@ export function getCachedApiData(path) {
 }
 
 function setCachedApiData(path, data) {
+  if (responseCache.has(path)) {
+    responseCache.delete(path);
+  } else if (responseCache.size >= MAX_RESPONSE_CACHE) {
+    const oldestKey = responseCache.keys().next().value;
+    if (oldestKey) responseCache.delete(oldestKey);
+  }
   responseCache.set(path, { data, ts: Date.now() });
 }
 
@@ -227,7 +234,7 @@ export async function exchangeSupabaseSession({
 }
 
 export async function listRegisteredStudents({ force = false } = {}) {
-  return cachedGet('/api/auth/students', { ttlMs: 60_000, force });
+  return cachedGet('/api/auth/students', { ttlMs: 120_000, force });
 }
 
 // -----------------------------------------------------------------------------
@@ -235,7 +242,7 @@ export async function listRegisteredStudents({ force = false } = {}) {
 // -----------------------------------------------------------------------------
 
 export async function listBaskets({ force = false } = {}) {
-  return cachedGet('/api/baskets', { ttlMs: 30_000, force });
+  return cachedGet('/api/baskets', { ttlMs: 120_000, force });
 }
 
 export async function createBasket({ name, subject, class_name }) {
@@ -248,7 +255,7 @@ export async function createBasket({ name, subject, class_name }) {
 }
 
 export async function getBasket(basketId, { force = false } = {}) {
-  return cachedGet(`/api/baskets/${basketId}`, { ttlMs: 30_000, force });
+  return cachedGet(`/api/baskets/${basketId}`, { ttlMs: 120_000, force });
 }
 
 export async function deleteBasket(basketId) {
@@ -258,19 +265,43 @@ export async function deleteBasket(basketId) {
 }
 
 export async function listReferences(basketId, { force = false } = {}) {
-  return cachedGet(`/api/baskets/${basketId}/references`, { ttlMs: 30_000, force });
+  return cachedGet(`/api/baskets/${basketId}/references`, { ttlMs: 120_000, force });
 }
 
 export async function uploadReference(basketId, docType, file) {
+  const category =
+    docType === 'question_paper'
+      ? PDF_CATEGORIES.QUESTION_PAPERS
+      : PDF_CATEGORIES.RUBRICS;
+
+  let fileUrl = null;
+  if (file) {
+    try {
+      const res = await uploadPdfToSupabase(file, category, { examId: basketId });
+      fileUrl = res?.publicUrl || null;
+    } catch (err) {
+      console.warn('Supabase reference upload skipped:', err?.message || err);
+    }
+  }
+
   const formData = new FormData();
   formData.append('doc_type', docType);
   formData.append('file', file);
+  if (fileUrl) formData.append('file_url', fileUrl);
+
   const data = await apiRequest(`/api/baskets/${basketId}/references`, {
     method: 'POST',
     body: formData,
   });
   invalidateCachePrefix([`/api/baskets/${basketId}`, '/api/baskets']);
   return data;
+}
+
+export async function fetchReferencePdfBlob(basketId, docId) {
+  const res = await apiRequest(`/api/baskets/${basketId}/references/${docId}/pdf`, {
+    rawResponse: true,
+  });
+  return res.blob();
 }
 
 export async function deleteReference(basketId, docId) {
@@ -286,39 +317,38 @@ export async function deleteReference(basketId, docId) {
 // -----------------------------------------------------------------------------
 
 export async function listBasketSheets(basketId, { force = false } = {}) {
-  return cachedGet(`/api/baskets/${basketId}/sheets`, { ttlMs: 20_000, force });
+  return cachedGet(`/api/baskets/${basketId}/sheets`, { ttlMs: 120_000, force });
+}
+
+export function prefetchBasketWorkspace(basketId) {
+  if (!basketId) return;
+  Promise.all([
+    getBasket(basketId).catch(() => null),
+    listReferences(basketId).catch(() => null),
+    listBasketSheets(basketId).catch(() => null),
+  ]);
 }
 
 export async function uploadAnswerSheet(
   basketId,
-  { file, studentEmail, studentName, rollNumber, onStorageWarning }
+  { file, studentId = null, studentEmail, studentName, rollNumber }
 ) {
   let pdfUrl = null;
-  if (isSupabaseConfigured && supabase && file) {
+  if (file) {
     try {
-      const safeName = (file.name || 'answer_sheet.pdf').replace(/[^a-zA-Z0-9._-]/g, '_');
-      const filePath = `exams/${basketId}/${Date.now()}_${safeName}`;
-      const { error: uploadError } = await supabase.storage
-        .from('answer-sheets')
-        .upload(filePath, file, { contentType: 'application/pdf', upsert: false });
-
-      if (uploadError) {
-        console.warn('Supabase Storage upload skipped:', uploadError.message);
-        if (onStorageWarning) onStorageWarning(uploadError.message);
-      } else {
-        const { data: pubData } = supabase.storage
-          .from('answer-sheets')
-          .getPublicUrl(filePath);
-        pdfUrl = pubData?.publicUrl || null;
-      }
+      const res = await uploadPdfToSupabase(file, PDF_CATEGORIES.ANSWER_SHEETS, {
+        examId: basketId,
+        studentId: studentId || 'unassigned',
+      });
+      pdfUrl = res?.publicUrl || null;
     } catch (storageErr) {
-      console.warn('Supabase Storage upload error:', storageErr?.message || storageErr);
-      if (onStorageWarning) onStorageWarning(storageErr?.message || 'Supabase Storage unavailable');
+      console.warn('Supabase answer sheet upload skipped:', storageErr?.message || storageErr);
     }
   }
 
   const formData = new FormData();
   formData.append('file', file);
+  if (studentId) formData.append('student_id', String(studentId));
   if (studentEmail) formData.append('student_email', studentEmail);
   if (studentName) formData.append('student_name', studentName);
   if (rollNumber) formData.append('roll_number', rollNumber);
@@ -373,7 +403,12 @@ export async function downloadAnswerSheetPdf({ pdfUrl, filename, fetchFallbackBl
 }
 
 export async function getSheetDetail(sheetId, { force = false } = {}) {
-  return cachedGet(`/api/sheets/${sheetId}`, { ttlMs: 20_000, force });
+  return cachedGet(`/api/sheets/${sheetId}`, { ttlMs: 120_000, force });
+}
+
+export function prefetchSheetDetail(sheetId) {
+  if (!sheetId) return Promise.resolve(null);
+  return getSheetDetail(sheetId).catch(() => null);
 }
 
 export async function fetchSheetPdfBlob(sheetId) {
@@ -402,13 +437,6 @@ export async function fetchSheetPdfBlob(sheetId) {
 export async function fetchSheetPdfBlobUrl(sheetId) {
   const blob = await fetchSheetPdfBlob(sheetId);
   return URL.createObjectURL(blob);
-}
-
-export async function digitizeSheet(sheetId) {
-  const data = await apiRequest(`/api/sheets/${sheetId}/digitize`, { method: 'POST' });
-  setCachedApiData(`/api/sheets/${sheetId}`, data);
-  invalidateCachePrefix(['/api/baskets']);
-  return data;
 }
 
 export async function digitizeSheetStream(sheetId, { onEvent, signal } = {}) {
@@ -558,11 +586,11 @@ export async function overrideEvaluation(evaluationId, { overriddenMarks, reason
 // -----------------------------------------------------------------------------
 
 export async function getStudentDashboard({ force = false } = {}) {
-  return cachedGet('/api/student/dashboard', { ttlMs: 30_000, force });
+  return cachedGet('/api/student/dashboard', { ttlMs: 120_000, force });
 }
 
 export async function getStudentExamDetail(sheetId, { force = false } = {}) {
-  return cachedGet(`/api/student/exams/${sheetId}`, { ttlMs: 30_000, force });
+  return cachedGet(`/api/student/exams/${sheetId}`, { ttlMs: 120_000, force });
 }
 
 export async function fetchStudentExamPdfBlob(sheetId, { download = false } = {}) {
@@ -662,15 +690,15 @@ export async function runBasketSimilarity(basketId, { forceRecompute = false } =
 }
 
 export async function getBasketSimilarity(basketId, { force = false } = {}) {
-  return cachedGet(`/api/baskets/${basketId}/similarity`, { ttlMs: 15_000, force });
+  return cachedGet(`/api/baskets/${basketId}/similarity`, { ttlMs: 60_000, force });
 }
 
 export async function getSimilarityComparison(comparisonId, { force = false } = {}) {
-  return cachedGet(`/api/similarity/comparisons/${comparisonId}`, { ttlMs: 15_000, force });
+  return cachedGet(`/api/similarity/comparisons/${comparisonId}`, { ttlMs: 120_000, force });
 }
 
 export async function getSimilarityPapers(comparisonId, { force = false } = {}) {
-  return cachedGet(`/api/similarity/comparisons/${comparisonId}/papers`, { ttlMs: 20_000, force });
+  return cachedGet(`/api/similarity/comparisons/${comparisonId}/papers`, { ttlMs: 120_000, force });
 }
 
 export async function fetchSheetPageImageUrl(sheetId, pageNumber, dpi = 180) {
@@ -711,8 +739,4 @@ export async function runAISimilarityInvestigation(
   });
   invalidateCachePrefix([`/api/similarity/comparisons/${comparisonId}`, '/api/baskets']);
   return data;
-}
-
-export async function getAISimilarityInvestigation(comparisonId) {
-  return apiRequest(`/api/similarity/comparisons/${comparisonId}/investigation`);
 }

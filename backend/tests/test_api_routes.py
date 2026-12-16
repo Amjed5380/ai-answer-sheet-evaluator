@@ -75,21 +75,45 @@ def test_extract_endpoint_success(monkeypatch):
     assert len(data["extraction"]["answers"]) == 1
     assert data["extraction"]["answers"][0]["question_number"] == "1"
 
-def test_list_and_download_saved_results(tmp_path, monkeypatch):
-    from app.config import settings
-    monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path)
 
-    # Create dummy result file in tmp_path
-    sample_file = tmp_path / "20261124_test_result.json"
-    sample_file.write_text('{"status": "ok"}', encoding="utf-8")
+def test_extract_rejects_localhost_pdf_url_and_preserves_cloud_url(monkeypatch):
+    import pypdf
 
-    list_resp = client.get("/api/results")
-    assert list_resp.status_code == 200
-    files = list_resp.json()
-    assert len(files) == 1
-    assert files[0]["filename"] == "20261124_test_result.json"
+    dummy_extraction = ExtractionResult(
+        student_metadata=StudentMetadata(name="Bob", roll_number="123", total_pages_processed=1),
+        answers=[],
+    )
+    mock_resp = ExtractionResponse(
+        success=True,
+        model="gemini-mock",
+        processing_time_seconds=0.2,
+        usage=TokenUsage(input_tokens=1, output_tokens=2, total_tokens=3),
+        extraction=dummy_extraction,
+    )
+    monkeypatch.setattr(
+        "app.api.extraction_routes.extraction_service.process_pdf",
+        lambda pdf_bytes, filename: mock_resp,
+    )
 
-    # Download it
-    dl_resp = client.get(f"/api/results/{sample_file.name}")
-    assert dl_resp.status_code == 200
-    assert dl_resp.json() == {"status": "ok"}
+    writer = pypdf.PdfWriter()
+    writer.add_blank_page(width=100, height=100)
+    stream = io.BytesIO()
+    writer.write(stream)
+    pdf_bytes = stream.getvalue()
+
+    bad = client.post(
+        "/api/extract",
+        data={"pdf_url": "http://localhost:5173/tmp.pdf"},
+        files={"file": ("sheet.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert bad.status_code == 400
+
+    cloud_url = "https://proj.supabase.co/storage/v1/object/public/answer-sheets/quick-extractor/guest/1700_sheet.pdf"
+    ok = client.post(
+        "/api/extract",
+        data={"pdf_url": cloud_url},
+        files={"file": ("sheet.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["pdf_url"] == cloud_url
+

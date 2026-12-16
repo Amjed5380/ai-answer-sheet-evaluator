@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -11,11 +11,11 @@ import {
   Link2,
   Loader2,
   RefreshCw,
-  ShieldAlert,
   Sparkles,
 } from 'lucide-react';
 import {
   fetchSheetPageImageUrl,
+  getCachedApiData,
   getSimilarityComparison,
   getSimilarityPapers,
   runAISimilarityInvestigation,
@@ -29,12 +29,21 @@ const AI_CLASS_STYLES = {
 };
 
 const AI_CLASS_LABELS = {
-  likely_similar_source: 'Likely Similar Source',
-  inconclusive: 'Inconclusive — Manual Verification Recommended',
-  no_strong_evidence: 'No Strong Evidence of Copying',
+  likely_similar_source: 'High Similarity',
+  inconclusive: 'Needs Review',
+  no_strong_evidence: 'Likely Independent',
 };
 
-function HighlightedText({ text, intervals }) {
+function formatCleanSnippet(value) {
+  if (!value) return '';
+  return String(value)
+    .replace(/\\r\\n|\\n|\\t/g, ' ')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+const HighlightedText = memo(function HighlightedText({ text, intervals }) {
   if (!text) {
     return <span className="italic text-slate-400">No text extracted for this question.</span>;
   }
@@ -95,7 +104,7 @@ function HighlightedText({ text, intervals }) {
     );
   }
   return <>{segments}</>;
-}
+});
 
 function StudentPagePane({
   title,
@@ -203,9 +212,11 @@ function StudentPagePane({
 }
 
 export default function SideBySideComparisonView({ comparisonId, onBack }) {
-  const [detail, setDetail] = useState(null);
-  const [papers, setPapers] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const initialDetail = getCachedApiData(`/api/similarity/comparisons/${comparisonId}`);
+  const initialPapers = getCachedApiData(`/api/similarity/comparisons/${comparisonId}/papers`);
+  const [detail, setDetail] = useState(initialDetail);
+  const [papers, setPapers] = useState(initialPapers);
+  const [loading, setLoading] = useState(!(initialDetail && initialPapers));
   const [error, setError] = useState('');
   const [banner, setBanner] = useState('');
 
@@ -228,11 +239,17 @@ export default function SideBySideComparisonView({ comparisonId, onBack }) {
 
   useEffect(() => {
     let active = true;
-    setLoading(true);
+    const cachedDetail = getCachedApiData(`/api/similarity/comparisons/${comparisonId}`);
+    const cachedPapers = getCachedApiData(`/api/similarity/comparisons/${comparisonId}/papers`);
+    if (cachedDetail) setDetail(cachedDetail);
+    if (cachedPapers) setPapers(cachedPapers);
+    if (!(cachedDetail && cachedPapers)) {
+      setLoading(true);
+    }
     setError('');
     Promise.all([
-      getSimilarityComparison(comparisonId, { force: true }),
-      getSimilarityPapers(comparisonId, { force: true }),
+      getSimilarityComparison(comparisonId),
+      getSimilarityPapers(comparisonId),
     ])
       .then(([compData, paperData]) => {
         if (!active) return;
@@ -313,7 +330,7 @@ export default function SideBySideComparisonView({ comparisonId, onBack }) {
         forceReanalyze,
       });
       setDetail((prev) => (prev ? { ...prev, ai_report: report, has_ai_report: true } : prev));
-      setBanner('Independent AI investigation report generated and saved.');
+      setBanner('AI report generated and saved.');
     } catch (err) {
       setError(err.message || 'AI investigation failed.');
     } finally {
@@ -398,14 +415,6 @@ export default function SideBySideComparisonView({ comparisonId, onBack }) {
       <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <button
-              type="button"
-              onClick={onBack}
-              className="mb-2 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-[#800020]"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" />
-              Back to Similarity Dashboard
-            </button>
             <h1 className="flex items-center gap-2 text-xl font-bold text-slate-900">
               <Columns2 className="h-5 w-5 text-[#800020]" />
               {papers.sheet_a.student_name} vs {papers.sheet_b.student_name}
@@ -652,15 +661,19 @@ export default function SideBySideComparisonView({ comparisonId, onBack }) {
 
       {/* Independent Optional AI Investigation Report */}
       <div className="rounded-2xl border border-purple-200 bg-white p-6 shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-purple-100 pb-4">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-purple-100 pb-3.5">
           <div>
             <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
               <Sparkles className="h-5 w-5 text-purple-700" />
-              Independent AI Investigation Report
+              AI Report
             </h2>
-            <p className="mt-0.5 text-xs text-slate-500">
-              Triggered explicitly by teacher. Sends ONLY Student A &amp; Student B&apos;s digitized answers to the
-              configured LLM (excludes algorithmic scores, evaluation marks, and prior reports).
+            <p className="mt-1 text-xs text-slate-500">
+              Compares only digitized student answers for teacher review — not proof of misconduct.
+              {aiReport?.model_audit?.model_used && (
+                <span className="ml-2 inline-block rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600">
+                  {aiReport.model_audit.model_used}
+                </span>
+              )}
             </p>
           </div>
           {!aiReport && (
@@ -678,87 +691,58 @@ export default function SideBySideComparisonView({ comparisonId, onBack }) {
 
         {aiReport && aiData ? (
           <div className="mt-4 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs text-amber-900">
-              <div className="flex items-center gap-2">
-                <ShieldAlert className="h-4 w-4 shrink-0 text-amber-700" />
-                <span>{aiReport.disclaimer}</span>
-              </div>
-              {aiReport.model_audit?.model_used && (
-                <span className="rounded-md bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600">
-                  Model: {aiReport.model_audit.model_used}
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span
+                  className={`inline-flex items-center rounded-full px-3 py-1 text-xs font-bold ${
+                    AI_CLASS_STYLES[aiReport.classification] || AI_CLASS_STYLES.inconclusive
+                  }`}
+                >
+                  {AI_CLASS_LABELS[aiReport.classification] || aiReport.classification}
                 </span>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3">
-              <span
-                className={`inline-flex items-center rounded-full px-3 py-1 text-xs font-bold ${
-                  AI_CLASS_STYLES[aiReport.classification] || AI_CLASS_STYLES.inconclusive
-                }`}
-              >
-                {AI_CLASS_LABELS[aiReport.classification] || aiReport.classification}
-              </span>
-              <span className="text-xs font-semibold text-slate-700">
-                Evidence Confidence: {Math.round((aiReport.confidence || 0) * 100)}%
-              </span>
-            </div>
-
-            <div className="rounded-xl bg-slate-50 p-4 text-sm text-slate-800">
-              <p className="mb-1 text-xs font-bold uppercase tracking-wide text-slate-500">Executive Summary</p>
-              <p>{aiData.executive_summary}</p>
-            </div>
-
-            {aiData.common_technical_content_note && (
-              <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-4 text-xs text-emerald-900">
-                <strong>Expected Technical / Textbook Similarity (Not Suspicious): </strong>
-                {aiData.common_technical_content_note}
+                <span className="text-xs font-semibold text-slate-600">
+                  {Math.round((aiReport.confidence || 0) * 100)}% confidence
+                </span>
               </div>
-            )}
+              <p className="mt-2.5 text-sm leading-relaxed text-slate-800">
+                {formatCleanSnippet(aiData.executive_summary || aiData.final_conclusion)}
+              </p>
+            </div>
 
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div className="rounded-xl border border-slate-200 p-4">
                 <p className="text-xs font-bold uppercase tracking-wide text-slate-600">
-                  Notable Similarities / Passages
+                  Key Similarities
                 </p>
                 {aiData.exact_matching_passages?.length > 0 ? (
-                  <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-slate-700">
-                    {aiData.exact_matching_passages.map((p, i) => (
-                      <li key={i}>{p}</li>
+                  <ul className="mt-2 list-disc space-y-1.5 pl-4 text-xs text-slate-700">
+                    {aiData.exact_matching_passages.slice(0, 4).map((p, i) => (
+                      <li key={i}>{formatCleanSnippet(p)}</li>
                     ))}
                   </ul>
                 ) : (
-                  <p className="mt-2 text-xs italic text-slate-400">No verbatim distinctive passages reported.</p>
+                  <p className="mt-2 text-xs italic text-slate-400">No unusual shared passages found.</p>
                 )}
               </div>
               <div className="rounded-xl border border-slate-200 p-4">
                 <p className="text-xs font-bold uppercase tracking-wide text-slate-600">
-                  Differences Indicating Independent Work
+                  Key Differences
                 </p>
                 {aiData.differences?.length > 0 ? (
-                  <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-slate-700">
-                    {aiData.differences.map((d, i) => (
-                      <li key={i}>{d}</li>
+                  <ul className="mt-2 list-disc space-y-1.5 pl-4 text-xs text-slate-700">
+                    {aiData.differences.slice(0, 4).map((d, i) => (
+                      <li key={i}>{formatCleanSnippet(d)}</li>
                     ))}
                   </ul>
                 ) : (
-                  <p className="mt-2 text-xs italic text-slate-400">No major structural differences noted.</p>
+                  <p className="mt-2 text-xs italic text-slate-400">No major differences noted.</p>
                 )}
               </div>
-            </div>
-
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs text-slate-700">
-              <p>
-                <strong>Final Conclusion:</strong> {aiData.final_conclusion}
-              </p>
-              <p className="mt-1">
-                <strong>Recommendation for Teacher:</strong> {aiData.recommendation_for_teacher}
-              </p>
             </div>
           </div>
         ) : (
           <p className="mt-4 text-xs text-slate-500">
-            No AI investigation report has been generated for this pair yet. Click <strong>Analyze with AI</strong> above
-            when you want a second-stage independent assessment.
+            No AI investigation report yet. Click <strong>Analyze with AI</strong> for a quick plain-language comparison.
           </p>
         )}
       </div>

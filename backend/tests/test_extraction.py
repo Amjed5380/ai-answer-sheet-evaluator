@@ -53,7 +53,7 @@ def test_execute_with_retry_succeeds_on_second_attempt():
     assert retries == 1
     assert calls == 2
 
-def test_extraction_service_with_mocked_gemini(tmp_path, monkeypatch):
+def test_extraction_service_with_mocked_gemini():
     # Setup mock Gemini service
     mock_gemini = MagicMock(spec=GeminiService)
     mock_gemini.model_name = "gemini-test-model"
@@ -75,10 +75,6 @@ def test_extraction_service_with_mocked_gemini(tmp_path, monkeypatch):
     mock_usage = TokenUsage(input_tokens=150, output_tokens=80, total_tokens=230)
     mock_gemini.extract_from_pdf_bytes.return_value = (dummy_result, mock_usage, 1.45, 0)
 
-    # Patch settings OUTPUT_DIR to temp directory
-    from app.config import settings
-    monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path)
-
     service = ExtractionService(gemini_service=mock_gemini)
     pdf_bytes = create_dummy_pdf(1)
     response = service.process_pdf(pdf_bytes=pdf_bytes, filename="mock_answer.pdf")
@@ -87,8 +83,4 @@ def test_extraction_service_with_mocked_gemini(tmp_path, monkeypatch):
     assert response.model == "gemini-test-model"
     assert response.usage.total_tokens == 230
     assert len(response.extraction.answers) == 1
-    assert response.saved_file is not None
-
-    # Check file was saved in tmp_path
-    saved_file = tmp_path / response.saved_file
-    assert saved_file.exists()
+    assert response.saved_file is None

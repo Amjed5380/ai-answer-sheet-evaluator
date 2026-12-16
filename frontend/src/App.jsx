@@ -1,14 +1,25 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import { Loader2 } from 'lucide-react';
 import Navbar from './components/Navbar';
 import AuthPage from './pages/AuthPage';
-import BasketDetail from './pages/BasketDetail';
-import Home from './pages/Home';
-import SheetResultView from './pages/SheetResultView';
-import SideBySideComparisonView from './pages/SideBySideComparisonView';
-import SimilarityDashboard from './pages/SimilarityDashboard';
 import StudentDashboard from './pages/StudentDashboard';
-import StudentResultPage from './pages/StudentResultPage';
 import TeacherDashboard from './pages/TeacherDashboard';
+
+const BasketDetail = lazy(() => import('./pages/BasketDetail'));
+const Home = lazy(() => import('./pages/Home'));
+const SheetResultView = lazy(() => import('./pages/SheetResultView'));
+const SideBySideComparisonView = lazy(() => import('./pages/SideBySideComparisonView'));
+const SimilarityDashboard = lazy(() => import('./pages/SimilarityDashboard'));
+const StudentResultPage = lazy(() => import('./pages/StudentResultPage'));
+
+function RouteSuspenseFallback() {
+  return (
+    <div className="flex w-full items-center justify-center px-4 py-16 text-sm text-slate-500">
+      <Loader2 className="mr-2 h-5 w-5 animate-spin text-[#800020]" />
+      Loading view...
+    </div>
+  );
+}
 import {
   clearAuthSession,
   fetchCurrentUser,
@@ -254,7 +265,9 @@ export default function App() {
             </button>
           </div>
         )}
-        <Home />
+        <Suspense fallback={<RouteSuspenseFallback />}>
+          <Home />
+        </Suspense>
       </div>
     );
   }
@@ -287,12 +300,14 @@ export default function App() {
           onLogout={handleLogout}
         />
         {selectedSheetId ? (
-          <StudentResultPage
-            sheetId={selectedSheetId}
-            onBack={() =>
-              navigateTo({ mode: 'portal', selectedBasketId: null, selectedSheetId: null })
-            }
-          />
+          <Suspense fallback={<RouteSuspenseFallback />}>
+            <StudentResultPage
+              sheetId={selectedSheetId}
+              onBack={() =>
+                navigateTo({ mode: 'portal', selectedBasketId: null, selectedSheetId: null })
+              }
+            />
+          </Suspense>
         ) : (
           <StudentDashboard
             user={user}
@@ -322,68 +337,74 @@ export default function App() {
           onLogout={handleLogout}
         />
 
-        {selectedSheetId ? (
-          <SheetResultView
-            sheetId={selectedSheetId}
-            onBack={() =>
-              navigateTo({ mode: 'portal', selectedBasketId, selectedSheetId: null })
-            }
-          />
-        ) : selectedBasketId && similarityView && comparisonId ? (
-          <SideBySideComparisonView
-            comparisonId={comparisonId}
-            onBack={() =>
-              navigateTo({
-                mode: 'portal',
-                selectedBasketId,
-                selectedSheetId: null,
-                similarityView: true,
-                comparisonId: null,
-              })
-            }
-          />
-        ) : selectedBasketId && similarityView ? (
-          <SimilarityDashboard
-            basketId={selectedBasketId}
-            onBack={() =>
-              navigateTo({ mode: 'portal', selectedBasketId, selectedSheetId: null })
-            }
-            onOpenComparison={(cid) =>
-              navigateTo({
-                mode: 'portal',
-                selectedBasketId,
-                selectedSheetId: null,
-                similarityView: true,
-                comparisonId: cid,
-              })
-            }
-          />
-        ) : selectedBasketId ? (
-          <BasketDetail
-            basketId={selectedBasketId}
-            onBack={() =>
-              navigateTo({ mode: 'portal', selectedBasketId: null, selectedSheetId: null })
-            }
-            onOpenSheet={(sid) =>
-              navigateTo({ mode: 'portal', selectedBasketId, selectedSheetId: sid })
-            }
-            onOpenSimilarity={(bid) =>
-              navigateTo({
-                mode: 'portal',
-                selectedBasketId: bid,
-                selectedSheetId: null,
-                similarityView: true,
-                comparisonId: null,
-              })
-            }
-          />
-        ) : (
-          <TeacherDashboard
-            onSelectBasket={(bid) =>
-              navigateTo({ mode: 'portal', selectedBasketId: bid, selectedSheetId: null })
-            }
-          />
-        )}
+        <Suspense fallback={<RouteSuspenseFallback />}>
+          {selectedSheetId ? (
+            <SheetResultView
+              sheetId={selectedSheetId}
+              basketId={selectedBasketId}
+              onSelectSheet={(nextSheetId) =>
+                navigateTo({ mode: 'portal', selectedBasketId, selectedSheetId: nextSheetId })
+              }
+              onBack={() =>
+                navigateTo({ mode: 'portal', selectedBasketId, selectedSheetId: null })
+              }
+            />
+          ) : selectedBasketId && similarityView && comparisonId ? (
+            <SideBySideComparisonView
+              comparisonId={comparisonId}
+              onBack={() =>
+                navigateTo({
+                  mode: 'portal',
+                  selectedBasketId,
+                  selectedSheetId: null,
+                  similarityView: true,
+                  comparisonId: null,
+                })
+              }
+            />
+          ) : selectedBasketId && similarityView ? (
+            <SimilarityDashboard
+              basketId={selectedBasketId}
+              onBack={() =>
+                navigateTo({ mode: 'portal', selectedBasketId, selectedSheetId: null })
+              }
+              onOpenComparison={(cid) =>
+                navigateTo({
+                  mode: 'portal',
+                  selectedBasketId,
+                  selectedSheetId: null,
+                  similarityView: true,
+                  comparisonId: cid,
+                })
+              }
+            />
+          ) : selectedBasketId ? (
+            <BasketDetail
+              basketId={selectedBasketId}
+              onBack={() =>
+                navigateTo({ mode: 'portal', selectedBasketId: null, selectedSheetId: null })
+              }
+              onOpenSheet={(sid) =>
+                navigateTo({ mode: 'portal', selectedBasketId, selectedSheetId: sid })
+              }
+              onOpenSimilarity={(bid) =>
+                navigateTo({
+                  mode: 'portal',
+                  selectedBasketId: bid,
+                  selectedSheetId: null,
+                  similarityView: true,
+                  comparisonId: null,
+                })
+              }
+            />
+          ) : (
+            <TeacherDashboard
+              onSelectBasket={(bid) =>
+                navigateTo({ mode: 'portal', selectedBasketId: bid, selectedSheetId: null })
+              }
+            />
+          )}
+        </Suspense>
       </div>
     </EvaluationProvider>
   );

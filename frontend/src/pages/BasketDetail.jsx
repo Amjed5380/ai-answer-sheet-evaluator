@@ -22,16 +22,20 @@ import {
   bulkUnpublishBasket,
   deleteReference,
   deleteSheet,
+  downloadAnswerSheetPdf,
+  fetchReferencePdfBlob,
   getBasket,
   getCachedApiData,
   listBasketSheets,
   listReferences,
   listRegisteredStudents,
+  prefetchSheetDetail,
   publishSheet,
   unpublishSheet,
   uploadAnswerSheet,
   uploadReference,
 } from '../services/api';
+import { isValidRemotePdfUrl } from '../services/supabaseStorage';
 import { useEvaluationStore } from '../services/evaluationStore';
 
 const DOC_TYPE_LABELS = {
@@ -118,6 +122,9 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet, onOpenSimi
       setReferences(rData);
       setSheets(sData);
       setStudents(studData);
+      if (sData?.length > 0) {
+        prefetchSheetDetail(sData[0].id);
+      }
     } catch (err) {
       if (!hasWarmCache) setError(err.message || 'Failed to load exam workspace.');
     } finally {
@@ -185,16 +192,14 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet, onOpenSimi
     setUploadingSheet(true);
     setError('');
     setBanner('');
-    let storageWarning = '';
     try {
+      const matchedStudent = students.find((s) => s.email === selectedStudentEmail);
       const created = await uploadAnswerSheet(basketId, {
         file: sheetFile,
+        studentId: matchedStudent?.id || null,
         studentEmail: selectedStudentEmail,
         studentName,
         rollNumber,
-        onStorageWarning: (msg) => {
-          storageWarning = msg;
-        },
       });
       setSheets((prev) => [created, ...prev]);
       setSheetFile(null);
@@ -202,11 +207,7 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet, onOpenSimi
       setStudentName('');
       setRollNumber('');
       e.target.reset();
-      setBanner(
-        storageWarning
-          ? `Uploaded answer sheet #${created.id} locally (Supabase bucket warning: ${storageWarning}).`
-          : `Uploaded answer sheet #${created.id}. Click "Evaluate" to digitize & grade.`
-      );
+      setBanner(`Uploaded answer sheet #${created.id} (saved to database). Click "Evaluate" to digitize & grade.`);
     } catch (err) {
       setError(err.message || 'Failed to upload answer sheet.');
     } finally {
@@ -762,6 +763,8 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet, onOpenSimi
                               <button
                                 type="button"
                                 onClick={() => onOpenSheet(sheet.id)}
+                                onMouseEnter={() => prefetchSheetDetail(sheet.id)}
+                                onFocus={() => prefetchSheetDetail(sheet.id)}
                                 className="inline-flex items-center gap-1 rounded-lg border border-[#f3cfd6] bg-[#fbf0f2] px-3 py-1.5 text-xs font-semibold text-[#800020] hover:bg-[#f7e1e5]"
                               >
                                 <Eye className="h-3.5 w-3.5" />
@@ -998,31 +1001,70 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet, onOpenSimi
               </div>
             ) : (
               <ul className="divide-y divide-slate-100">
-                {references.map((doc) => (
-                  <li key={doc.id} className="flex items-center justify-between px-6 py-4 hover:bg-slate-50">
-                    <div>
-                      <p className="font-medium text-slate-900">{doc.file_name}</p>
-                      <div className="mt-1 flex items-center gap-2 text-xs text-slate-500">
-                        <span className="rounded-md bg-slate-100 px-2 py-0.5 font-medium text-slate-700">
-                          {DOC_TYPE_LABELS[doc.doc_type] || doc.doc_type}
-                        </span>
-                        {doc.chunks_indexed != null && (
-                          <span className="rounded-md bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700">
-                            {doc.chunks_indexed} chunks indexed
+                {references.map((doc) => {
+                  const hasRemoteUrl = isValidRemotePdfUrl(doc.file_url);
+                  const isPdf = (doc.file_name || '').toLowerCase().endsWith('.pdf');
+                  return (
+                    <li key={doc.id} className="flex items-center justify-between gap-4 px-6 py-4 hover:bg-slate-50">
+                      <div>
+                        <p className="font-medium text-slate-900">{doc.file_name}</p>
+                        <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                          <span className="rounded-md bg-slate-100 px-2 py-0.5 font-medium text-slate-700">
+                            {DOC_TYPE_LABELS[doc.doc_type] || doc.doc_type}
                           </span>
-                        )}
+                          {doc.chunks_indexed != null && (
+                            <span className="rounded-md bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700">
+                              {doc.chunks_indexed} chunks indexed
+                            </span>
+                          )}
+                          {!hasRemoteUrl && (
+                            <span className="rounded-md bg-amber-50 px-2 py-0.5 font-medium text-amber-800">
+                              Legacy record (no cloud URL)
+                            </span>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteReference(doc.id)}
-                      title="Delete reference"
-                      className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
-                  </li>
-                ))}
+                      <div className="flex items-center gap-2">
+                        {hasRemoteUrl && (
+                          <a
+                            href={doc.file_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                            title="Open in new window"
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                            Open Fullscreen
+                          </a>
+                        )}
+                        {isPdf && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              downloadAnswerSheetPdf({
+                                pdfUrl: hasRemoteUrl ? doc.file_url : null,
+                                filename: doc.file_name || `reference_${doc.id}.pdf`,
+                                fetchFallbackBlob: () => fetchReferencePdfBlob(basketId, doc.id),
+                              }).catch((err) => setError(err.message || 'Failed to download PDF.'))
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                            title="Download PDF"
+                          >
+                            Download
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteReference(doc.id)}
+                          title="Delete reference"
+                          className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>

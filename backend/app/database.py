@@ -1,4 +1,3 @@
-from datetime import datetime
 import secrets
 import sqlalchemy as sa
 from sqlalchemy.orm import declarative_base, sessionmaker
@@ -159,6 +158,17 @@ def _apply_safe_migrations(target_engine) -> None:
             migrations.append(
                 "ALTER TABLE answer_sheets ADD COLUMN IF NOT EXISTS pdf_url VARCHAR(1024) NULL"
             )
+        if "pdf_data" not in sheet_cols:
+            migrations.append(
+                "ALTER TABLE answer_sheets ADD COLUMN IF NOT EXISTS pdf_data BYTEA NULL"
+            )
+
+    if "reference_documents" in existing_tables:
+        ref_cols = {col["name"] for col in inspector.get_columns("reference_documents")}
+        if "file_data" not in ref_cols:
+            migrations.append(
+                "ALTER TABLE reference_documents ADD COLUMN IF NOT EXISTS file_data BYTEA NULL"
+            )
 
     if "teacher_overrides" in existing_tables:
         override_cols = {col["name"] for col in inspector.get_columns("teacher_overrides")}
@@ -181,9 +191,21 @@ def _apply_safe_migrations(target_engine) -> None:
             migrations.append(
                 "ALTER TABLE baskets ADD COLUMN IF NOT EXISTS question_paper_error TEXT NULL"
             )
+        if "question_paper_url" not in basket_cols:
+            migrations.append(
+                "ALTER TABLE baskets ADD COLUMN IF NOT EXISTS question_paper_url VARCHAR(1024) NULL"
+            )
+        if "rubric_url" not in basket_cols:
+            migrations.append(
+                "ALTER TABLE baskets ADD COLUMN IF NOT EXISTS rubric_url VARCHAR(1024) NULL"
+            )
 
     if "reference_documents" in existing_tables:
         ref_cols = {col["name"] for col in inspector.get_columns("reference_documents")}
+        if "file_url" not in ref_cols:
+            migrations.append(
+                "ALTER TABLE reference_documents ADD COLUMN IF NOT EXISTS file_url VARCHAR(1024) NULL"
+            )
         if "processing_status" not in ref_cols:
             migrations.append(
                 "ALTER TABLE reference_documents ADD COLUMN IF NOT EXISTS processing_status VARCHAR(32) NOT NULL DEFAULT 'processed'"

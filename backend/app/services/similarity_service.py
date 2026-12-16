@@ -8,7 +8,6 @@ from app.models import (
     AnswerSheet,
     Basket,
     ReferenceDocument,
-    SimilarityAIReport,
     SimilarityPairComparison,
     SimilarityQuestionMatch,
     SimilarityRun,
@@ -22,7 +21,7 @@ from app.schemas import (
 )
 from app.services.chunking_service import extract_text_from_bytes
 from app.services.pdf_service import PDFService
-from app.services.question_paper_service import canonicalize_question_key, render_question_paper_text
+from app.services.question_paper_service import render_question_paper_text
 from app.services.similarity_engine import (
     DEFAULT_SIMILARITY_CONFIG,
     ExtractedQuestionAnswer,
@@ -432,9 +431,7 @@ class SimilarityService:
         # Read actual PDF page count cleanly via PDFService without calling Gemini
         total_pages = max_page
         try:
-            pdf_bytes = PDFService.read_pdf_with_fallback(
-                self.storage, sheet.pdf_path, getattr(sheet, "pdf_url", None)
-            )
+            pdf_bytes = PDFService.read_sheet_pdf(self.storage, sheet)
             total_pages = max(1, PDFService.get_page_count(pdf_bytes))
         except Exception:
             pass

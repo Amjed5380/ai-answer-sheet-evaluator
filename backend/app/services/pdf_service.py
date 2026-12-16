@@ -105,14 +105,17 @@ class PDFService:
         storage: Any,
         pdf_path: Optional[str],
         pdf_url: Optional[str] = None,
+        pdf_data: Optional[bytes] = None,
     ) -> bytes:
-        """Read PDF bytes from local StorageProvider first, falling back to remote pdf_url."""
+        """Read PDF bytes from local StorageProvider, PostgreSQL BYTEA, or remote pdf_url."""
         if pdf_path:
             try:
                 return storage.read_file(pdf_path)
             except FileNotFoundError:
-                if not pdf_url:
-                    raise
+                pass
+
+        if pdf_data:
+            return bytes(pdf_data)
 
         clean_url = (pdf_url or "").strip()
         if clean_url.startswith(("http://", "https://")):
@@ -126,4 +129,57 @@ class PDFService:
             except Exception as exc:
                 logger.warning(f"Remote PDF fallback failed for url={clean_url[:120]}: {exc}")
 
-        raise FileNotFoundError("Stored PDF file could not be loaded locally or from pdf_url.")
+        raise FileNotFoundError("Stored PDF file could not be loaded locally, from database, or from pdf_url.")
+
+    @staticmethod
+    def read_sheet_pdf(storage: Any, sheet: Any) -> bytes:
+        """
+        Read an AnswerSheet PDF lazily: local disk first (zero DB transfer),
+        then PostgreSQL deferred `pdf_data` BYTEA, then remote `pdf_url`.
+        """
+        pdf_path = getattr(sheet, "pdf_path", None)
+        if pdf_path:
+            try:
+                return storage.read_file(pdf_path)
+            except FileNotFoundError:
+                pass
+        db_bytes = getattr(sheet, "pdf_data", None)
+        if db_bytes:
+            return bytes(db_bytes)
+        return PDFService.read_pdf_with_fallback(
+            storage,
+            pdf_path=None,
+            pdf_url=getattr(sheet, "pdf_url", None),
+        )
+
+    @staticmethod
+    def validate_remote_pdf_url(pdf_url: Optional[str]) -> Optional[str]:
+        """Validate that a stored PDF URL is a remote http(s) URL (never localhost or blob:)."""
+        if pdf_url is None:
+            return None
+        candidate = pdf_url.strip()
+        if not candidate:
+            return None
+        low = candidate.lower()
+        if low.startswith("blob:") or "localhost" in low or "127.0.0.1" in low:
+            raise ValueError("pdf_url must be a public cloud URL, not localhost or a blob: URL.")
+        if not low.startswith(("https://", "http://")):
+            raise ValueError("pdf_url must be a valid http(s) URL.")
+        return candidate
+
+    @staticmethod
+    def read_reference_bytes(storage: Any, ref_doc: Any) -> bytes:
+        """Read a ReferenceDocument lazily from hot storage, PostgreSQL `file_data`, or remote `file_url`."""
+        file_path = getattr(ref_doc, "file_path", None)
+        if file_path:
+            try:
+                return storage.read_file(file_path)
+            except FileNotFoundError:
+                pass
+        db_bytes = getattr(ref_doc, "file_data", None)
+        if db_bytes:
+            return bytes(db_bytes)
+        file_url = getattr(ref_doc, "file_url", None)
+        if file_url:
+            return PDFService.read_pdf_with_fallback(storage, pdf_path=None, pdf_url=file_url)
+        raise FileNotFoundError("Stored reference document bytes could not be loaded.")

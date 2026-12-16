@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { memo, useMemo, useState } from 'react';
 import { AlertCircle, Image as ImageIcon } from 'lucide-react';
 import katex from 'katex';
 
@@ -455,7 +455,7 @@ function VisualContentBlock({ block, index }) {
   );
 }
 
-export default function QuestionCard({ answer }) {
+const QuestionCard = memo(function QuestionCard({ answer }) {
   const {
     question_number,
     page_numbers,
@@ -559,4 +559,6 @@ export default function QuestionCard({ answer }) {
       </div>
     </div>
   );
-}
+});
+
+export default QuestionCard;

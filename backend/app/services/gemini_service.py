@@ -1,6 +1,4 @@
-import json
-import tempfile
-import os
+import io
 from typing import Tuple, Dict, Any, Optional, Type, TypeVar, Iterator, List
 from google import genai
 from google.genai import types
@@ -217,15 +215,11 @@ class GeminiService:
                 text=f"{QUESTION_PAPER_EXTRACTION_PROMPT}\n\nQuestion Paper File: '{filename}'."
             )
             if use_files_api:
-                with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp_file:
-                    tmp_file.write(pdf_bytes)
-                    tmp_path = tmp_file.name
-                try:
-                    uploaded_file = self.client.files.upload(file=tmp_path, mime_type="application/pdf")
-                    content_parts = [uploaded_file, prompt_part]
-                finally:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
+                uploaded_file = self.client.files.upload(
+                    file=io.BytesIO(pdf_bytes),
+                    config={"mime_type": "application/pdf"},
+                )
+                content_parts = [uploaded_file, prompt_part]
             else:
                 pdf_part = types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
                 content_parts = [pdf_part, prompt_part]
@@ -311,21 +305,13 @@ class GeminiService:
             prompt_part = types.Part.from_text(text=prompt_text)
 
             if use_files_api:
-                logger.info(f"File size {file_size / (1024*1024):.1f}MB >= 20MB. Using Gemini Files API for upload...")
-                with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp_file:
-                    tmp_file.write(pdf_bytes)
-                    tmp_path = tmp_file.name
-
-                try:
-                    uploaded_file = self.client.files.upload(
-                        file=tmp_path,
-                        mime_type="application/pdf",
-                    )
-                    content_parts = [uploaded_file, prompt_part]
-                    logger.info(f"Uploaded file to Gemini Files API: {uploaded_file.name}")
-                finally:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
+                logger.info(f"File size {file_size / (1024*1024):.1f}MB >= 20MB. Uploading in-memory stream to Gemini Files API...")
+                uploaded_file = self.client.files.upload(
+                    file=io.BytesIO(pdf_bytes),
+                    config={"mime_type": "application/pdf"},
+                )
+                content_parts = [uploaded_file, prompt_part]
+                logger.info(f"Uploaded file to Gemini Files API: {uploaded_file.name}")
             else:
                 logger.info(f"File size {file_size / 1024:.1f}KB < 20MB. Using inline PDF bytes for single-pass request.")
                 pdf_part = types.Part.from_bytes(
@@ -422,15 +408,11 @@ class GeminiService:
             prompt_part = types.Part.from_text(text=prompt_text)
 
             if use_files_api:
-                with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp_file:
-                    tmp_file.write(pdf_bytes)
-                    tmp_path = tmp_file.name
-                try:
-                    uploaded_file = self.client.files.upload(file=tmp_path, mime_type="application/pdf")
-                    content_parts = [uploaded_file, prompt_part]
-                finally:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
+                uploaded_file = self.client.files.upload(
+                    file=io.BytesIO(pdf_bytes),
+                    config={"mime_type": "application/pdf"},
+                )
+                content_parts = [uploaded_file, prompt_part]
             else:
                 pdf_part = types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
                 content_parts = [pdf_part, prompt_part]

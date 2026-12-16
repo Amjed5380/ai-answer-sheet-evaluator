@@ -1,8 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowLeft,
-  CheckCircle2,
   Columns2,
   FileWarning,
   Loader2,
@@ -13,6 +11,7 @@ import {
 import {
   getBasket,
   getBasketSimilarity,
+  getCachedApiData,
   runBasketSimilarity,
 } from '../services/api';
 
@@ -43,35 +42,40 @@ const REVIEW_LABELS = {
 };
 
 export default function SimilarityDashboard({ basketId, onBack, onOpenComparison }) {
-  const [basket, setBasket] = useState(null);
-  const [runData, setRunData] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const initialBasket = getCachedApiData(`/api/baskets/${basketId}`);
+  const initialSim = getCachedApiData(`/api/baskets/${basketId}/similarity`);
+  const [basket, setBasket] = useState(initialBasket);
+  const [runData, setRunData] = useState(initialSim);
+  const [loading, setLoading] = useState(!initialSim);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState('');
   const [filterMode, setFilterMode] = useState('all'); // 'all' | 'flagged' | 'unreviewed'
 
   const loadOrRun = async ({ forceRecompute = false } = {}) => {
+    const hasWarm = Boolean(getCachedApiData(`/api/baskets/${basketId}/similarity`));
     setError('');
     if (forceRecompute) {
       setRunning(true);
-    } else {
+    } else if (!hasWarm) {
       setLoading(true);
     }
     try {
-      const bData = await getBasket(basketId);
+      const [bData, existingSim] = await Promise.all([
+        getBasket(basketId),
+        !forceRecompute ? getBasketSimilarity(basketId) : Promise.resolve(null),
+      ]);
       setBasket(bData);
 
-      let simData = null;
-      if (!forceRecompute) {
-        simData = await getBasketSimilarity(basketId, { force: true });
-      }
+      let simData = existingSim;
       if (!simData || forceRecompute) {
         setRunning(true);
         simData = await runBasketSimilarity(basketId, { forceRecompute });
       }
       setRunData(simData);
     } catch (err) {
-      setError(err.message || 'Failed to run answer sheet similarity check.');
+      if (!hasWarm) {
+        setError(err.message || 'Failed to run answer sheet similarity check.');
+      }
     } finally {
       setLoading(false);
       setRunning(false);
@@ -107,14 +111,6 @@ export default function SimilarityDashboard({ basketId, onBack, onOpenComparison
       <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <button
-              type="button"
-              onClick={onBack}
-              className="mb-2 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-[#800020]"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" />
-              Back to Exam
-            </button>
             <h1 className="flex items-center gap-2 text-2xl font-bold text-slate-900">
               <Columns2 className="h-6 w-6 text-[#800020]" />
               Answer Sheet Similarity &amp; Copy Detection

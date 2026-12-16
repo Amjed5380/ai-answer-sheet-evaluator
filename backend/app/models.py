@@ -2,6 +2,7 @@ from sqlalchemy import (
     Boolean,
     Column,
     Integer,
+    LargeBinary,
     String,
     Float,
     Text,
@@ -10,7 +11,7 @@ from sqlalchemy import (
     func,
 )
 import sqlalchemy as sa
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import deferred, relationship
 from app.database import Base, JSONType
 
 
@@ -46,6 +47,8 @@ class Basket(Base):
     question_paper_structure = Column(JSONType, nullable=True)
     question_paper_status = Column(String(32), nullable=False, default="pending", server_default="pending")
     question_paper_error = Column(Text, nullable=True)
+    question_paper_url = Column(String(1024), nullable=True)
+    rubric_url = Column(String(1024), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     # Relationships
@@ -64,6 +67,8 @@ class ReferenceDocument(Base):
     doc_type = Column(String(50), nullable=False)  # "question_paper", "marking_scheme_answer_key", "additional_notes" (plus legacy aliases)
     file_name = Column(String(255), nullable=False)
     file_path = Column(String(512), nullable=False)
+    file_url = Column(String(1024), nullable=True)
+    file_data = deferred(Column(LargeBinary, nullable=True))
     processing_status = Column(String(32), nullable=False, default="processed", server_default="processed")
     structured_data = Column(JSONType, nullable=True)
     error_message = Column(Text, nullable=True)
@@ -83,6 +88,7 @@ class AnswerSheet(Base):
     roll_number = Column(String(100), nullable=True, index=True)
     pdf_path = Column(String(512), nullable=False)
     pdf_url = Column(String(1024), nullable=True)
+    pdf_data = deferred(Column(LargeBinary, nullable=True))
     extracted_data = Column(JSONType, nullable=True)  # Full ExtractionResult JSON
     status = Column(String(50), nullable=False, default="uploaded")  # "uploaded", "extracted", "evaluated", "reviewed"
     is_published = Column(Boolean, nullable=False, default=False, server_default=sa.false())
@@ -266,3 +272,17 @@ class SimilarityAIReport(Base):
 
     # Relationships
     comparison = relationship("SimilarityPairComparison", back_populates="ai_reports")
+
+
+class QuickExtraction(Base):
+    __tablename__ = "quick_extractions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    file_name = Column(String(255), nullable=False)
+    pdf_url = Column(String(1024), nullable=True)
+    pdf_data = deferred(Column(LargeBinary, nullable=True))
+    model = Column(String(128), nullable=False)
+    processing_time_seconds = Column(Float, nullable=False, default=0.0)
+    usage_data = Column(JSONType, nullable=True)
+    extraction_data = Column(JSONType, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)

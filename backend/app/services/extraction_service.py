@@ -1,10 +1,5 @@
-import json
-import re
-import datetime
-from pathlib import Path
 from typing import Optional, Iterator, Dict, Any
 
-from app.config import settings
 from app.prompts.extraction_prompt import (
     TARGETED_DIAGRAM_REEXTRACT_PROMPT,
     TARGETED_TABLE_REEXTRACT_PROMPT,
@@ -192,23 +187,14 @@ class ExtractionService:
             normalize_extraction_result(extraction_result)
             report = validate_extraction_result(extraction_result, verify_multiline_tables=False)
 
-        # Step 5: Save results locally
-        saved_filepath = self._save_extraction_result(
-            filename=filename,
-            extraction=extraction_result,
-            usage=usage,
-            duration=duration,
-            model=self.gemini_service.model_name
-        )
-
-        # Step 6: Construct and return response
+        # Step 5: Construct and return response (persistence handled in cloud DB/Storage)
         return ExtractionResponse(
             success=True,
             model=self.gemini_service.model_name,
             processing_time_seconds=round(duration, 2),
             usage=usage,
             extraction=extraction_result,
-            saved_file=saved_filepath.name if saved_filepath else None,
+            saved_file=None,
             warnings=report.warnings,
         )
 
@@ -281,46 +267,3 @@ class ExtractionService:
             warnings=report.warnings,
         )
         yield {"event": "extraction_response", "response": resp}
-
-    def _save_extraction_result(
-        self,
-        filename: str,
-        extraction: ExtractionResult,
-        usage: TokenUsage,
-        duration: float,
-        model: str
-    ) -> Optional[Path]:
-        """
-        Saves the validated extraction and execution metadata to extracted_results/
-        with a timestamp-based non-colliding filename.
-        """
-        try:
-            settings.ensure_output_dir()
-            timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            # Sanitize filename
-            clean_name = re.sub(r'[^a-zA-Z0-9_\-]', '_', Path(filename).stem)
-            target_path = settings.OUTPUT_DIR / f"{timestamp}_{clean_name}.json"
-
-            # Avoid collisions if called within same second
-            counter = 1
-            while target_path.exists():
-                target_path = settings.OUTPUT_DIR / f"{timestamp}_{clean_name}_{counter}.json"
-                counter += 1
-
-            payload = {
-                "saved_at": datetime.datetime.now().isoformat(),
-                "original_filename": filename,
-                "model": model,
-                "processing_time_seconds": round(duration, 2),
-                "usage": usage.model_dump(),
-                "extraction": extraction.model_dump()
-            }
-
-            with open(target_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2, ensure_ascii=False)
-
-            logger.info(f"Saved extraction result to: {target_path}")
-            return target_path
-        except Exception as e:
-            logger.error(f"Failed to save extraction result locally: {e}")
-            return None

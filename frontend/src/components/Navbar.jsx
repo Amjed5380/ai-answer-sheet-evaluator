@@ -1,4 +1,3 @@
-import React from 'react';
 import { BookOpenCheck, FileSearch, LayoutDashboard, LogOut, UserCircle2 } from 'lucide-react';
 
 export default function Navbar({ user, activeMode, onSwitchMode, onLogout }) {

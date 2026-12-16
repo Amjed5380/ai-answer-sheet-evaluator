@@ -16,6 +16,7 @@ import {
   deleteBasket,
   getCachedApiData,
   listBaskets,
+  prefetchBasketWorkspace,
 } from '../services/api';
 
 export default function TeacherDashboard({ onSelectBasket }) {
@@ -247,6 +248,8 @@ export default function TeacherDashboard({ onSelectBasket }) {
               <div
                 key={basket.id}
                 onClick={() => onSelectBasket(basket.id)}
+                onMouseEnter={() => prefetchBasketWorkspace(basket.id)}
+                onFocus={() => prefetchBasketWorkspace(basket.id)}
                 className="group cursor-pointer rounded-2xl border border-slate-200 bg-white p-5 shadow-xs transition hover:border-[#800020]/50 hover:shadow-md"
               >
                 <div className="flex items-start justify-between gap-2">

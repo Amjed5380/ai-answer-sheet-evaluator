@@ -11,7 +11,6 @@ from app.schemas import (
     StudentDashboardResponse,
     StudentExamDetailResponse,
     StudentExamItem,
-    StudentQuestionEvaluationItem,
     TutorChatHistoryResponse,
     TutorChatReplyResponse,
     TutorChatRequest,
@@ -56,17 +55,6 @@ def get_student_exam_detail(
     digitized answers, and question-wise evaluations (reflecting teacher overrides).
     """
     return student_service.get_exam_detail(db, sheet_id, student)
-
-
-@router.get("/exams/{sheet_id}/questions", response_model=List[StudentQuestionEvaluationItem])
-def get_student_exam_questions(
-    sheet_id: int,
-    db: Session = Depends(get_db),
-    student: User = Depends(require_student),
-):
-    """Return ordered question-wise evaluation feedback and digitized answers for a released exam."""
-    sheet = student_service.get_owned_sheet(db, sheet_id, student, require_published=True)
-    return student_service.build_question_evaluations(db, sheet)
 
 
 @router.get("/exams/{sheet_id}/pdf")

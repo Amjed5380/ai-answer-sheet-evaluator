@@ -28,8 +28,6 @@ class Settings(BaseSettings):
     REQUEST_DELAY_SECONDS: float = Field(default=0.0)
     LOG_LEVEL: str = Field(default="INFO")
 
-    # Storage directory for saved Phase 1 extractions
-    OUTPUT_DIR: Path = Field(default=BASE_DIR / "extracted_results")
     INLINE_BYTES_THRESHOLD_BYTES: int = Field(default=20 * 1024 * 1024)
 
     # ---------------------------------------------------------
@@ -81,10 +79,14 @@ class Settings(BaseSettings):
     # ---------------------------------------------------------
     SUPABASE_URL: str = Field(default="")
     VITE_SUPABASE_URL: str = Field(default="")
+    SUPABASE_ANON_KEY: str = Field(default="")
+    VITE_SUPABASE_ANON_KEY: str = Field(default="")
+    SUPABASE_SERVICE_ROLE_KEY: str = Field(default="")
+    SUPABASE_PDF_BUCKET: str = Field(default="answer-sheets")
     SUPABASE_JWT_SECRET: str = Field(default="")
     SUPABASE_JWT_AUDIENCE: str = Field(default="authenticated")
 
-    @field_validator("OUTPUT_DIR", "STORAGE_DIR", "CHROMA_DIR", mode="after")
+    @field_validator("STORAGE_DIR", "CHROMA_DIR", mode="after")
     @classmethod
     def anchor_relative_paths(cls, v: Path) -> Path:
         """Ensure relative paths in .env always resolve from project root BASE_DIR."""
@@ -92,13 +94,8 @@ class Settings(BaseSettings):
             return (BASE_DIR / v).resolve()
         return v
 
-    def ensure_output_dir(self):
-        """Backward-compatible helper for Phase 1."""
-        self.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
     def ensure_dirs(self):
-        """Ensure all required runtime directories exist."""
-        self.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        """Ensure required runtime directories exist."""
         self.STORAGE_DIR.mkdir(parents=True, exist_ok=True)
         self.CHROMA_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -117,6 +114,13 @@ class Settings(BaseSettings):
                 "Please set SUPABASE_URL to your Supabase project URL."
             )
         return url
+
+    def get_supabase_storage_key(self) -> Optional[str]:
+        for raw in (self.SUPABASE_SERVICE_ROLE_KEY, self.SUPABASE_ANON_KEY, self.VITE_SUPABASE_ANON_KEY):
+            val = (raw or "").strip().strip('"\'')
+            if val and "your_supabase_anon_key" not in val:
+                return val
+        return None
 
     def get_database_url(self) -> str:
         url = self.DATABASE_URL.strip().strip('"\'')

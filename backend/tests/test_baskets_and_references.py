@@ -390,3 +390,73 @@ def test_teacher_upload_list_and_delete_reference_workflow(basket_api_client):
     # 6. Delete basket
     del_basket = client.delete(f"/api/baskets/{basket_id}", headers=headers)
     assert del_basket.status_code == 200
+
+
+def test_reference_persists_cloud_urls_and_rejects_localhost_or_blob(basket_api_client):
+    """Ensure question_paper_url / rubric_url / file_url persist and localhost/blob URLs are rejected."""
+    client, _, _ = basket_api_client
+    headers = {"Authorization": f"Bearer {create_access_token(1, 'teacher', 'ta@college.edu')}"}
+    b_resp = client.post("/api/baskets", json={"name": "Cloud URL Exam", "subject": "DB"}, headers=headers)
+    assert b_resp.status_code == 201
+    basket_id = b_resp.json()["id"]
+
+    # Reject localhost and blob URLs
+    bad = client.post(
+        f"/api/baskets/{basket_id}/references",
+        data={"doc_type": "marking_scheme", "file_url": "http://localhost:5173/rubric.pdf"},
+        files={"file": ("rubric.txt", b"Q1: 5 marks", "text/plain")},
+        headers=headers,
+    )
+    assert bad.status_code == 400
+
+    bad_blob = client.post(
+        f"/api/baskets/{basket_id}/references",
+        data={"doc_type": "marking_scheme", "file_url": "blob:http://localhost:5173/abc"},
+        files={"file": ("rubric.txt", b"Q1: 5 marks", "text/plain")},
+        headers=headers,
+    )
+    assert bad_blob.status_code == 400
+
+    # Valid cloud Supabase public URL saves to reference_documents.file_url and baskets.rubric_url
+    cloud_url = "https://example.supabase.co/storage/v1/object/public/answer-sheets/rubrics/1/1700_scheme.txt"
+    ok = client.post(
+        f"/api/baskets/{basket_id}/references",
+        data={"doc_type": "marking_scheme", "file_url": cloud_url},
+        files={"file": ("scheme.txt", b"Question 1 [5 marks]\nExplain B+ Trees.", "text/plain")},
+        headers=headers,
+    )
+    assert ok.status_code == 201
+    assert ok.json()["file_url"] == cloud_url
+
+    basket_detail = client.get(f"/api/baskets/{basket_id}", headers=headers)
+    assert basket_detail.status_code == 200
+    assert basket_detail.json()["rubric_url"] == cloud_url
+
+
+def test_cloud_storage_provider_and_supabase_upload_helper(monkeypatch):
+    """Ensure CloudOnlyStorageProvider never writes to disk and upload_pdf_to_supabase uses answer-sheets bucket prefixes."""
+    from unittest.mock import MagicMock
+    from app.services.storage_service import CloudOnlyStorageProvider, upload_pdf_to_supabase
+    from app.config import settings
+
+    cloud = CloudOnlyStorageProvider()
+    key = cloud.save_file("baskets/1/sheets/demo.pdf", b"%PDF-1.4\n")
+    assert cloud.read_file(key) == b"%PDF-1.4\n"
+    assert cloud.delete_file(key) is True
+
+    monkeypatch.setattr(settings, "SUPABASE_URL", "https://proj.supabase.co")
+    monkeypatch.setattr(settings, "SUPABASE_ANON_KEY", "test-anon-key")
+    monkeypatch.setattr(settings, "SUPABASE_PDF_BUCKET", "answer-sheets")
+
+    fake_resp = MagicMock(status_code=200, text="OK")
+    with patch("app.services.storage_service.httpx.post", return_value=fake_resp) as mock_post:
+        url = upload_pdf_to_supabase(b"%PDF-1.4", "My Sheet (1).pdf", "answer-sheets", exam_id=42, student_id=9)
+        assert url is not None
+        assert url.startswith("https://proj.supabase.co/storage/v1/object/public/answer-sheets/answer-sheets/42/9/")
+        assert url.endswith("_My_Sheet__1_.pdf")
+        qp_url = upload_pdf_to_supabase(b"%PDF-1.4", "qp.pdf", "question-papers", exam_id=42)
+        assert qp_url.startswith("https://proj.supabase.co/storage/v1/object/public/answer-sheets/question-papers/42/")
+        qe_url = upload_pdf_to_supabase(b"%PDF-1.4", "scan.pdf", "quick-extractor", user_id=7)
+        assert qe_url.startswith("https://proj.supabase.co/storage/v1/object/public/answer-sheets/quick-extractor/7/")
+        assert mock_post.call_count == 3
+

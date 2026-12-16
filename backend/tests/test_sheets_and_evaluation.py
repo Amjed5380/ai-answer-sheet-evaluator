@@ -1138,8 +1138,21 @@ def test_upload_sheet_persists_pdf_url_and_remote_fallback(sheet_api_env):
 
     # Delete local disk copy and verify cross-machine remote fallback via mocked httpx.get
     sheet_obj = fake_db.query(AnswerSheet).filter(AnswerSheet.id == sid).first()
+    assert sheet_obj.pdf_data == _make_sample_pdf_bytes() or sheet_obj.pdf_data is not None
+    saved_db_bytes = sheet_obj.pdf_data
     route_eval_service.storage.delete_file(sheet_obj.pdf_path)
 
+    # First verify DB BYTEA serves PDF & PNG directly without local disk or HTTP call
+    db_pdf_res = client.get(f"/api/sheets/{sid}/pdf", headers=headers)
+    assert db_pdf_res.status_code == 200
+    assert db_pdf_res.content == saved_db_bytes
+
+    db_png_res = client.get(f"/api/sheets/{sid}/pages/1", headers=headers)
+    assert db_png_res.status_code == 200
+    assert db_png_res.headers["content-type"] == "image/png"
+
+    # Now also clear pdf_data to verify remote pdf_url httpx fallback still works
+    sheet_obj.pdf_data = None
     remote_bytes = _make_sample_pdf_bytes()
     fake_resp = MagicMock(status_code=200, content=remote_bytes)
     with patch("app.services.pdf_service.httpx.get", return_value=fake_resp) as mock_get:

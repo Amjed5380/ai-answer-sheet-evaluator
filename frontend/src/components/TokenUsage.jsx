@@ -1,4 +1,3 @@
-import React from 'react';
 import { Clock, Cpu, FileText, User, Hash } from 'lucide-react';
 
 export default function TokenUsage({ usage, duration, model, studentMetadata }) {

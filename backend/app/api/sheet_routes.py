@@ -3,7 +3,7 @@ import json
 from typing import List, Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer, joinedload, selectinload
 
 from app.api.basket_routes import _get_owned_basket, compute_basket_release_summary
 from app.api.dependencies import require_teacher
@@ -29,15 +29,28 @@ router = APIRouter(prefix="/api", tags=["Teacher Answer Sheets & Evaluation"])
 evaluation_service = EvaluationService()
 
 
-def _get_owned_sheet(db: Session, sheet_id: int, teacher: User) -> AnswerSheet:
+def _get_owned_sheet(
+    db: Session,
+    sheet_id: int,
+    teacher: User,
+    eager_details: bool = False,
+) -> AnswerSheet:
     """Fetch an AnswerSheet and verify the authenticated teacher owns its parent basket."""
-    sheet = db.query(AnswerSheet).filter(AnswerSheet.id == sheet_id).first()
+    query = db.query(AnswerSheet)
+    if eager_details and hasattr(query, "options"):
+        query = query.options(
+            joinedload(AnswerSheet.basket),
+            selectinload(AnswerSheet.evaluations).selectinload(Evaluation.overrides),
+        )
+    sheet = query.filter(AnswerSheet.id == sheet_id).first()
     if sheet is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Answer sheet {sheet_id} not found.",
         )
-    basket = db.query(Basket).filter(Basket.id == sheet.basket_id).first()
+    basket = (
+        getattr(sheet, "basket", None) if eager_details else None
+    ) or db.query(Basket).filter(Basket.id == sheet.basket_id).first()
     if basket is None or basket.created_by != teacher.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -166,9 +179,17 @@ def list_basket_sheets(
 ):
     """List all uploaded student answer sheets in an exam basket."""
     _get_owned_basket(db, basket_id, teacher)
+    query = db.query(AnswerSheet)
+    if hasattr(query, "options"):
+        query = query.options(
+            defer(AnswerSheet.extracted_data),
+            joinedload(AnswerSheet.basket),
+            selectinload(AnswerSheet.evaluations)
+            .defer(Evaluation.step_breakdown)
+            .selectinload(Evaluation.overrides),
+        )
     sheets = (
-        db.query(AnswerSheet)
-        .filter(AnswerSheet.basket_id == basket_id)
+        query.filter(AnswerSheet.basket_id == basket_id)
         .order_by(AnswerSheet.created_at.desc())
         .all()
     )
@@ -182,7 +203,7 @@ def get_sheet_detail(
     teacher: User = Depends(require_teacher),
 ):
     """Retrieve full digitized content and question-wise evaluations for an answer sheet."""
-    sheet = _get_owned_sheet(db, sheet_id, teacher)
+    sheet = _get_owned_sheet(db, sheet_id, teacher, eager_details=True)
     return _to_sheet_detail(sheet)
 
 
@@ -195,9 +216,7 @@ def get_sheet_pdf(
     """Stream the stored answer sheet PDF for authenticated teacher preview."""
     sheet = _get_owned_sheet(db, sheet_id, teacher)
     try:
-        pdf_bytes = PDFService.read_pdf_with_fallback(
-            evaluation_service.storage, sheet.pdf_path, getattr(sheet, "pdf_url", None)
-        )
+        pdf_bytes = PDFService.read_sheet_pdf(evaluation_service.storage, sheet)
     except FileNotFoundError:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -219,9 +238,7 @@ def render_sheet_page_png(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="page_number must be >= 1.")
     sheet = _get_owned_sheet(db, sheet_id, teacher)
     try:
-        pdf_bytes = PDFService.read_pdf_with_fallback(
-            evaluation_service.storage, sheet.pdf_path, getattr(sheet, "pdf_url", None)
-        )
+        pdf_bytes = PDFService.read_sheet_pdf(evaluation_service.storage, sheet)
     except FileNotFoundError:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stored PDF file could not be found.")
     try:
