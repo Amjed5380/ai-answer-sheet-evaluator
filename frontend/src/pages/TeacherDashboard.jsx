@@ -14,12 +14,14 @@ import {
 import {
   createBasket,
   deleteBasket,
+  getCachedApiData,
   listBaskets,
 } from '../services/api';
 
 export default function TeacherDashboard({ onSelectBasket }) {
-  const [baskets, setBaskets] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const initialBaskets = getCachedApiData('/api/baskets');
+  const [baskets, setBaskets] = useState(initialBaskets || []);
+  const [loading, setLoading] = useState(!initialBaskets);
   const [error, setError] = useState('');
 
   // Create form state
@@ -29,14 +31,15 @@ export default function TeacherDashboard({ onSelectBasket }) {
   const [className, setClassName] = useState('');
   const [creating, setCreating] = useState(false);
 
-  const loadBaskets = async () => {
-    setLoading(true);
+  const loadBaskets = async ({ force = false } = {}) => {
+    const hasCache = Boolean(getCachedApiData('/api/baskets'));
+    if (!hasCache) setLoading(true);
     setError('');
     try {
-      const data = await listBaskets();
+      const data = await listBaskets({ force });
       setBaskets(data);
     } catch (err) {
-      setError(err.message || 'Failed to load exams.');
+      if (!hasCache) setError(err.message || 'Failed to load exams.');
     } finally {
       setLoading(false);
     }

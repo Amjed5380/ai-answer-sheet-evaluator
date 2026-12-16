@@ -7,6 +7,54 @@ const TOKEN_KEY = 'ai_evaluator_token';
 const USER_KEY = 'ai_evaluator_user';
 const REMEMBER_EMAIL_KEY = 'ai_evaluator_remember_email';
 
+const DEFAULT_CACHE_TTL_MS = 20_000;
+const MAX_PDF_BLOB_CACHE = 12;
+const responseCache = new Map();
+const inflightRequests = new Map();
+const pdfBlobCache = new Map();
+
+export function clearApiCaches() {
+  responseCache.clear();
+  inflightRequests.clear();
+  pdfBlobCache.clear();
+}
+
+export function getCachedApiData(path) {
+  const entry = responseCache.get(path);
+  return entry ? entry.data : null;
+}
+
+function setCachedApiData(path, data) {
+  responseCache.set(path, { data, ts: Date.now() });
+}
+
+function invalidateCachePrefix(prefixes) {
+  const list = Array.isArray(prefixes) ? prefixes : [prefixes];
+  for (const key of responseCache.keys()) {
+    if (list.some((p) => key.startsWith(p))) {
+      responseCache.delete(key);
+    }
+  }
+}
+
+function getCachedPdfBlob(cacheKey) {
+  const blob = pdfBlobCache.get(cacheKey);
+  if (!blob) return null;
+  pdfBlobCache.delete(cacheKey);
+  pdfBlobCache.set(cacheKey, blob);
+  return blob;
+}
+
+function setCachedPdfBlob(cacheKey, blob) {
+  if (pdfBlobCache.has(cacheKey)) {
+    pdfBlobCache.delete(cacheKey);
+  } else if (pdfBlobCache.size >= MAX_PDF_BLOB_CACHE) {
+    const oldestKey = pdfBlobCache.keys().next().value;
+    if (oldestKey) pdfBlobCache.delete(oldestKey);
+  }
+  pdfBlobCache.set(cacheKey, blob);
+}
+
 export function getStoredToken() {
   return sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY);
 }
@@ -25,6 +73,7 @@ export function getRememberedEmail() {
 }
 
 function saveAuthSession(token, user, rememberMe = true) {
+  clearApiCaches();
   sessionStorage.removeItem(TOKEN_KEY);
   sessionStorage.removeItem(USER_KEY);
   localStorage.removeItem(TOKEN_KEY);
@@ -42,6 +91,7 @@ function saveAuthSession(token, user, rememberMe = true) {
 }
 
 export function clearAuthSession() {
+  clearApiCaches();
   sessionStorage.removeItem(TOKEN_KEY);
   sessionStorage.removeItem(USER_KEY);
   localStorage.removeItem(TOKEN_KEY);
@@ -88,6 +138,26 @@ async function apiRequest(path, options = {}) {
     throw new Error(data.detail || `Request failed with status ${res.status}`);
   }
   return data;
+}
+
+async function cachedGet(path, { ttlMs = DEFAULT_CACHE_TTL_MS, force = false } = {}) {
+  const existing = responseCache.get(path);
+  if (!force && existing && Date.now() - existing.ts < ttlMs) {
+    return existing.data;
+  }
+  if (!force && inflightRequests.has(path)) {
+    return inflightRequests.get(path);
+  }
+  const promise = apiRequest(path)
+    .then((data) => {
+      setCachedApiData(path, data);
+      return data;
+    })
+    .finally(() => {
+      inflightRequests.delete(path);
+    });
+  inflightRequests.set(path, promise);
+  return promise;
 }
 
 // -----------------------------------------------------------------------------
@@ -154,59 +224,67 @@ export async function exchangeSupabaseSession({
   return data;
 }
 
-export async function listRegisteredStudents() {
-  return apiRequest('/api/auth/students');
+export async function listRegisteredStudents({ force = false } = {}) {
+  return cachedGet('/api/auth/students', { ttlMs: 60_000, force });
 }
 
 // -----------------------------------------------------------------------------
 // Teacher Exam Baskets & Reference Materials API
 // -----------------------------------------------------------------------------
 
-export async function listBaskets() {
-  return apiRequest('/api/baskets');
+export async function listBaskets({ force = false } = {}) {
+  return cachedGet('/api/baskets', { ttlMs: 30_000, force });
 }
 
 export async function createBasket({ name, subject, class_name }) {
-  return apiRequest('/api/baskets', {
+  const data = await apiRequest('/api/baskets', {
     method: 'POST',
     body: JSON.stringify({ name, subject, class_name: class_name || null }),
   });
+  invalidateCachePrefix(['/api/baskets']);
+  return data;
 }
 
-export async function getBasket(basketId) {
-  return apiRequest(`/api/baskets/${basketId}`);
+export async function getBasket(basketId, { force = false } = {}) {
+  return cachedGet(`/api/baskets/${basketId}`, { ttlMs: 30_000, force });
 }
 
 export async function deleteBasket(basketId) {
-  return apiRequest(`/api/baskets/${basketId}`, { method: 'DELETE' });
+  const data = await apiRequest(`/api/baskets/${basketId}`, { method: 'DELETE' });
+  invalidateCachePrefix(['/api/baskets']);
+  return data;
 }
 
-export async function listReferences(basketId) {
-  return apiRequest(`/api/baskets/${basketId}/references`);
+export async function listReferences(basketId, { force = false } = {}) {
+  return cachedGet(`/api/baskets/${basketId}/references`, { ttlMs: 30_000, force });
 }
 
 export async function uploadReference(basketId, docType, file) {
   const formData = new FormData();
   formData.append('doc_type', docType);
   formData.append('file', file);
-  return apiRequest(`/api/baskets/${basketId}/references`, {
+  const data = await apiRequest(`/api/baskets/${basketId}/references`, {
     method: 'POST',
     body: formData,
   });
+  invalidateCachePrefix([`/api/baskets/${basketId}`, '/api/baskets']);
+  return data;
 }
 
 export async function deleteReference(basketId, docId) {
-  return apiRequest(`/api/baskets/${basketId}/references/${docId}`, {
+  const data = await apiRequest(`/api/baskets/${basketId}/references/${docId}`, {
     method: 'DELETE',
   });
+  invalidateCachePrefix([`/api/baskets/${basketId}`, '/api/baskets']);
+  return data;
 }
 
 // -----------------------------------------------------------------------------
 // Teacher Answer Sheets & AI Evaluation API
 // -----------------------------------------------------------------------------
 
-export async function listBasketSheets(basketId) {
-  return apiRequest(`/api/baskets/${basketId}/sheets`);
+export async function listBasketSheets(basketId, { force = false } = {}) {
+  return cachedGet(`/api/baskets/${basketId}/sheets`, { ttlMs: 20_000, force });
 }
 
 export async function uploadAnswerSheet(basketId, { file, studentEmail, studentName, rollNumber }) {
@@ -216,24 +294,47 @@ export async function uploadAnswerSheet(basketId, { file, studentEmail, studentN
   if (studentName) formData.append('student_name', studentName);
   if (rollNumber) formData.append('roll_number', rollNumber);
 
-  return apiRequest(`/api/baskets/${basketId}/sheets`, {
+  const data = await apiRequest(`/api/baskets/${basketId}/sheets`, {
     method: 'POST',
     body: formData,
   });
+  invalidateCachePrefix([`/api/baskets/${basketId}`, '/api/baskets']);
+  return data;
 }
 
-export async function getSheetDetail(sheetId) {
-  return apiRequest(`/api/sheets/${sheetId}`);
+export async function getSheetDetail(sheetId, { force = false } = {}) {
+  return cachedGet(`/api/sheets/${sheetId}`, { ttlMs: 20_000, force });
 }
 
 export async function fetchSheetPdfBlobUrl(sheetId) {
-  const res = await apiRequest(`/api/sheets/${sheetId}/pdf`, { rawResponse: true });
-  const blob = await res.blob();
+  const cacheKey = `teacher_pdf_${sheetId}`;
+  const cachedBlob = getCachedPdfBlob(cacheKey);
+  if (cachedBlob) {
+    return URL.createObjectURL(cachedBlob);
+  }
+  const inflightKey = `/api/sheets/${sheetId}/pdf`;
+  let promise = inflightRequests.get(inflightKey);
+  if (!promise) {
+    promise = apiRequest(inflightKey, { rawResponse: true })
+      .then((res) => res.blob())
+      .then((blob) => {
+        setCachedPdfBlob(cacheKey, blob);
+        return blob;
+      })
+      .finally(() => {
+        inflightRequests.delete(inflightKey);
+      });
+    inflightRequests.set(inflightKey, promise);
+  }
+  const blob = await promise;
   return URL.createObjectURL(blob);
 }
 
 export async function digitizeSheet(sheetId) {
-  return apiRequest(`/api/sheets/${sheetId}/digitize`, { method: 'POST' });
+  const data = await apiRequest(`/api/sheets/${sheetId}/digitize`, { method: 'POST' });
+  setCachedApiData(`/api/sheets/${sheetId}`, data);
+  invalidateCachePrefix(['/api/baskets']);
+  return data;
 }
 
 async function readSseStream(res, onEvent) {
@@ -303,33 +404,44 @@ export async function evaluateSheetStream(
   if (!completedSheet) {
     throw new Error('Evaluation stream ended before returning final results.');
   }
+  setCachedApiData(`/api/sheets/${sheetId}`, completedSheet);
+  invalidateCachePrefix(['/api/baskets', '/api/student/']);
   return completedSheet;
 }
 
 export async function deleteSheet(sheetId) {
-  return apiRequest(`/api/sheets/${sheetId}`, { method: 'DELETE' });
+  const data = await apiRequest(`/api/sheets/${sheetId}`, { method: 'DELETE' });
+  pdfBlobCache.delete(`teacher_pdf_${sheetId}`);
+  invalidateCachePrefix([`/api/sheets/${sheetId}`, '/api/baskets', '/api/student/']);
+  return data;
 }
 
 export async function publishSheet(sheetId) {
-  return apiRequest(`/api/sheets/${sheetId}/publish`, { method: 'POST' });
+  const data = await apiRequest(`/api/sheets/${sheetId}/publish`, { method: 'POST' });
+  invalidateCachePrefix([`/api/sheets/${sheetId}`, '/api/baskets', '/api/student/']);
+  return data;
 }
 
 export async function unpublishSheet(sheetId) {
-  return apiRequest(`/api/sheets/${sheetId}/unpublish`, { method: 'POST' });
+  const data = await apiRequest(`/api/sheets/${sheetId}/unpublish`, { method: 'POST' });
+  invalidateCachePrefix([`/api/sheets/${sheetId}`, '/api/baskets', '/api/student/']);
+  return data;
 }
 
 export async function assignStudentToSheet(sheetId, { studentId, studentEmail }) {
-  return apiRequest(`/api/sheets/${sheetId}/assign-student`, {
+  const data = await apiRequest(`/api/sheets/${sheetId}/assign-student`, {
     method: 'PATCH',
     body: JSON.stringify({
       student_id: studentId ?? null,
       student_email: studentEmail || null,
     }),
   });
+  invalidateCachePrefix([`/api/sheets/${sheetId}`, '/api/baskets', '/api/student/']);
+  return data;
 }
 
 export async function overrideEvaluation(evaluationId, { overriddenMarks, reason, teacherFeedback }) {
-  return apiRequest(`/api/evaluations/${evaluationId}/override`, {
+  const data = await apiRequest(`/api/evaluations/${evaluationId}/override`, {
     method: 'POST',
     body: JSON.stringify({
       overridden_marks: overriddenMarks,
@@ -337,28 +449,51 @@ export async function overrideEvaluation(evaluationId, { overriddenMarks, reason
       teacher_feedback: teacherFeedback || null,
     }),
   });
+  invalidateCachePrefix(['/api/sheets/', '/api/baskets', '/api/student/']);
+  return data;
 }
 
 // -----------------------------------------------------------------------------
 // Student Portal & Exam-Specific RAG AI Tutor API
 // -----------------------------------------------------------------------------
 
-export async function getStudentDashboard() {
-  return apiRequest('/api/student/dashboard');
+export async function getStudentDashboard({ force = false } = {}) {
+  return cachedGet('/api/student/dashboard', { ttlMs: 30_000, force });
 }
 
-export async function getStudentExamDetail(sheetId) {
-  return apiRequest(`/api/student/exams/${sheetId}`);
+export async function getStudentExamDetail(sheetId, { force = false } = {}) {
+  return cachedGet(`/api/student/exams/${sheetId}`, { ttlMs: 30_000, force });
 }
 
 export async function fetchStudentExamPdfBlob(sheetId, { download = false } = {}) {
-  const qs = download ? '?download=true' : '';
-  const res = await apiRequest(`/api/student/exams/${sheetId}/pdf${qs}`, { rawResponse: true });
+  if (!download) {
+    const cacheKey = `student_pdf_${sheetId}`;
+    const cachedBlob = getCachedPdfBlob(cacheKey);
+    if (cachedBlob) {
+      return cachedBlob;
+    }
+    const inflightKey = `/api/student/exams/${sheetId}/pdf`;
+    let promise = inflightRequests.get(inflightKey);
+    if (!promise) {
+      promise = apiRequest(inflightKey, { rawResponse: true })
+        .then((res) => res.blob())
+        .then((blob) => {
+          setCachedPdfBlob(cacheKey, blob);
+          return blob;
+        })
+        .finally(() => {
+          inflightRequests.delete(inflightKey);
+        });
+      inflightRequests.set(inflightKey, promise);
+    }
+    return promise;
+  }
+  const res = await apiRequest(`/api/student/exams/${sheetId}/pdf?download=true`, { rawResponse: true });
   return res.blob();
 }
 
-export async function getTutorChatHistory(sheetId) {
-  return apiRequest(`/api/student/exams/${sheetId}/chat`);
+export async function getTutorChatHistory(sheetId, { force = false } = {}) {
+  return cachedGet(`/api/student/exams/${sheetId}/chat`, { ttlMs: 20_000, force });
 }
 
 export async function sendTutorChatMessageStream(
@@ -389,11 +524,14 @@ export async function sendTutorChatMessageStream(
   if (!finalReply) {
     throw new Error('ExamBuddy stream ended before completing the response.');
   }
+  invalidateCachePrefix([`/api/student/exams/${sheetId}/chat`]);
   return finalReply;
 }
 
 export async function resetTutorChatHistory(sheetId) {
-  return apiRequest(`/api/student/exams/${sheetId}/chat`, {
+  const data = await apiRequest(`/api/student/exams/${sheetId}/chat`, {
     method: 'DELETE',
   });
+  invalidateCachePrefix([`/api/student/exams/${sheetId}/chat`]);
+  return data;
 }

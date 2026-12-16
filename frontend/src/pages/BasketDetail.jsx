@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
-  ArrowLeft,
   BookOpen,
   CheckCircle2,
   Eye,
@@ -20,6 +19,7 @@ import {
   deleteSheet,
   digitizeSheet,
   getBasket,
+  getCachedApiData,
   listBasketSheets,
   listReferences,
   listRegisteredStudents,
@@ -45,13 +45,18 @@ const STATUS_STYLES = {
 };
 
 export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
-  const [basket, setBasket] = useState(null);
-  const [references, setReferences] = useState([]);
-  const [sheets, setSheets] = useState([]);
-  const [students, setStudents] = useState([]);
+  const cachedBasket = getCachedApiData(`/api/baskets/${basketId}`);
+  const cachedRefs = getCachedApiData(`/api/baskets/${basketId}/references`);
+  const cachedSheets = getCachedApiData(`/api/baskets/${basketId}/sheets`);
+  const cachedStudents = getCachedApiData('/api/auth/students');
+
+  const [basket, setBasket] = useState(cachedBasket);
+  const [references, setReferences] = useState(cachedRefs || []);
+  const [sheets, setSheets] = useState(cachedSheets || []);
+  const [students, setStudents] = useState(cachedStudents || []);
   const [activeTab, setActiveTab] = useState('sheets'); // 'sheets' | 'references'
 
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!(cachedBasket && cachedRefs && cachedSheets));
   const [error, setError] = useState('');
   const [banner, setBanner] = useState('');
 
@@ -72,22 +77,27 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
   const [busyAction, setBusyAction] = useState('');
   const { jobs, startEvaluation } = useEvaluationStore();
 
-  const loadAll = async () => {
-    setLoading(true);
+  const loadAll = async ({ force = false } = {}) => {
+    const hasWarmCache = Boolean(
+      getCachedApiData(`/api/baskets/${basketId}`) &&
+        getCachedApiData(`/api/baskets/${basketId}/references`) &&
+        getCachedApiData(`/api/baskets/${basketId}/sheets`)
+    );
+    if (!hasWarmCache) setLoading(true);
     setError('');
     try {
       const [bData, rData, sData, studData] = await Promise.all([
-        getBasket(basketId),
-        listReferences(basketId),
-        listBasketSheets(basketId),
-        listRegisteredStudents().catch(() => []),
+        getBasket(basketId, { force }),
+        listReferences(basketId, { force }),
+        listBasketSheets(basketId, { force }),
+        listRegisteredStudents({ force }).catch(() => []),
       ]);
       setBasket(bData);
       setReferences(rData);
       setSheets(sData);
       setStudents(studData);
     } catch (err) {
-      setError(err.message || 'Failed to load exam workspace.');
+      if (!hasWarmCache) setError(err.message || 'Failed to load exam workspace.');
     } finally {
       setLoading(false);
     }
@@ -260,16 +270,6 @@ export default function BasketDetail({ basketId, onBack, onOpenSheet }) {
 
   return (
     <div className="w-full px-4 py-6 sm:px-6 lg:px-8">
-      {/* Breadcrumb & Exam Header */}
-      <button
-        type="button"
-        onClick={onBack}
-        className="mb-4 inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-[#800020]"
-      >
-        <ArrowLeft className="h-4 w-4" />
-        Back to All Exams
-      </button>
-
       {basket && (
         <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
           <div className="flex flex-wrap items-center justify-between gap-4">

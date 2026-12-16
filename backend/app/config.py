@@ -60,8 +60,9 @@ class Settings(BaseSettings):
     LLM_FALLBACK_MODEL: str = Field(default="")
     LLM_FALLBACK_ENABLED: bool = Field(default=True)
     GEMINI_FALLBACK_ENABLED: bool = Field(default=True)
-    LLM_TIMEOUT_SECONDS: float = Field(default=90.0)
-    LLM_MAX_RETRIES: int = Field(default=2)
+    GEMINI_FAST_EVAL_ENABLED: bool = Field(default=True)
+    LLM_TIMEOUT_SECONDS: float = Field(default=20.0)
+    LLM_MAX_RETRIES: int = Field(default=1)
     CHAT_MODEL: str = Field(default="")
 
     # ---------------------------------------------------------

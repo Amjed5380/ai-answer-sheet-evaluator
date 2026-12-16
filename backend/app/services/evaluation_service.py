@@ -76,7 +76,9 @@ def _format_structured_diagram(sd: Dict[str, Any], fallback_desc: str = "") -> s
     uncertain = sd.get("uncertain_elements") or []
 
     comp_map = {c.get("id"): c.get("label") for c in components if c.get("id")}
-    lines: List[str] = [f"[Visual ({v_type}):]"]
+    lines: List[str] = [
+        f"[Visual ({v_type} — components={len(components)}, connections={len(connections)}):]"
+    ]
     if desc:
         lines.append(f"Visual Description: {desc}")
     if components:
@@ -527,15 +529,58 @@ class EvaluationService:
         if rubric_discrepancy:
             logger.warning(f"Basket {basket_id}: {rubric_discrepancy}")
 
-        # Collect student answers keyed by normalized (q_no, sub_q)
-        student_map: Dict[Tuple[str, str], str] = {}
-        ordered_keys: List[Tuple[str, str]] = []
-
+        # Collect student answers keyed by normalized (q_no, sub_q), healing sequential OCR duplicate labels
+        parsed_answers: List[Tuple[str, str, str]] = []
+        label_counts: Dict[Tuple[str, str], int] = {}
+        raw_present_nos: set[str] = set()
         for ans in answers:
             raw_label = str(ans.get("question_number") or "unknown")
             q_no, sub_q = parse_question_label(raw_label)
-            key = (q_no, sub_q)
             formatted = format_answer_content(ans)
+            parsed_answers.append((q_no, sub_q, formatted))
+            label_counts[(q_no, sub_q)] = label_counts.get((q_no, sub_q), 0) + 1
+            if q_no.isdigit():
+                raw_present_nos.add(q_no)
+
+        repaired_answers: List[Tuple[str, str, str]] = []
+        for idx, (q_no, sub_q, formatted) in enumerate(parsed_answers):
+            if (
+                sub_q == ""
+                and q_no.isdigit()
+                and label_counts.get((q_no, ""), 0) > 1
+                and formatted.strip()
+            ):
+                q_int = int(q_no)
+                prev_q = parsed_answers[idx - 1][0] if idx > 0 else ""
+                next_q = parsed_answers[idx + 1][0] if idx + 1 < len(parsed_answers) else ""
+                cand_minus = str(q_int - 1)
+                cand_plus = str(q_int + 1)
+                if (
+                    next_q == q_no
+                    and (q_int - 1) >= 1
+                    and cand_minus not in raw_present_nos
+                    and (cand_minus, "") in ref_map
+                    and (not prev_q.isdigit() or int(prev_q) < q_int - 1)
+                ):
+                    logger.info(f"Healed sequential duplicate answer label Q{q_no} -> Q{cand_minus} (before next Q{next_q}).")
+                    q_no = cand_minus
+                    raw_present_nos.add(cand_minus)
+                elif (
+                    prev_q == q_no
+                    and cand_plus not in raw_present_nos
+                    and (cand_plus, "") in ref_map
+                    and (not next_q.isdigit() or int(next_q) > q_int + 1)
+                ):
+                    logger.info(f"Healed sequential duplicate answer label Q{q_no} -> Q{cand_plus} (after prev Q{prev_q}).")
+                    q_no = cand_plus
+                    raw_present_nos.add(cand_plus)
+            repaired_answers.append((q_no, sub_q, formatted))
+
+        student_map: Dict[Tuple[str, str], str] = {}
+        ordered_keys: List[Tuple[str, str]] = []
+
+        for q_no, sub_q, formatted in repaired_answers:
+            key = (q_no, sub_q)
             if key not in student_map:
                 student_map[key] = formatted
                 ordered_keys.append(key)
@@ -703,12 +748,20 @@ class EvaluationService:
             "RULES:\n"
             "1. Output ONLY valid JSON `{\"evaluations\":[...]}` matching the schema. Include one entry for EVERY `question_label` in the prompt; preserve exact `question_label` and `max_marks`.\n"
             "2. Grade via `categories` (`criterion_id`, `criterion_description`, `category_max_marks`, `scoring_units`). Omit `step_breakdown` (leave `[]`).\n"
-            "   - Keep unit strings tiny: `expected_concept` (<=5 words), `student_evidence` (<=6 words, omit if empty), `reason` ('Valid' or <=4 words), `missing_or_incorrect` (omit if awarded==available).\n"
+            "   - EVERY category MUST include at least one `scoring_unit` (NEVER leave `scoring_units: []` on an evaluated category).\n"
+            "   - Keep `sum(marks_available)` across a category's units equal to `category_max_marks` so missing parts deduct proportionally (never over-pack units above `category_max_marks`).\n"
+            "   - Keep unit strings concise: `expected_concept` (<=5 words), `student_evidence` (<=6 words, '' if missing), `reason` ('Valid' or <=5 words), `missing_or_incorrect` ('' if awarded==available).\n"
             "   - Never leave `marks_available`/`marks_awarded` as 0.0 on valid items.\n"
-            "3. Comparison tables: separate category per column, independent unit per point; deduct if wrong column or factually false.\n"
-            "4. Partial credit & lists: read every word (including comma lists like 'try, except, finally'); never mark written items 'Missing'. When a rubric splits heading=0.5 vs heading+definition=1.0 (or asks to Explain/Define): award FULL 1.0 if a valid brief meaning/purpose is given (e.g. 'def - defines function', 'r | Read', 'len -> gives length'), and award 0.5 if ONLY bare names/keywords/symbols appear without explanation (e.g. 'Simple', 'try, except, finally'). Respect 'Any N' caps and diagram connections.\n"
-            "5. Full marks (`awarded_marks==max_marks`): leave `missing_points`, `incorrect_points`, `deduction_reasons` as `[]` and `improvement_feedback` as `''`. Partial/zero: concise lists + 1 short feedback sentence.\n"
-            "6. Ignore `[struck: ...]`; never guess `[illegible]`."
+            "3. Diagrams, Flowcharts & System Architecture (`[Visual (...):]`):\n"
+            "   - Grade BOTH visual structure and text explanation per the marking scheme.\n"
+            "   - Check `Diagram Components:` (required blocks & hierarchical `(inside ...)` containment) AND `Diagram Connections:` (directed arrows `->`, `<->`, `--` and labels). Deduct if key components, hierarchy containers, or flow connections are missing or wrong.\n"
+            "   - Do NOT ignore `[Visual (...)]` blocks, and do NOT award full explanation/example marks when only diagram labels exist without required descriptions/examples (or vice versa).\n"
+            "4. Comparison tables & partial credit:\n"
+            "   - Tables: separate category per column, independent unit per point; deduct if wrong column or factually false.\n"
+            "   - Read every written item (including comma lists); never mark written items 'Missing'. Respect 'Any N' caps.\n"
+            "   - When a rubric splits heading=0.5 vs heading+definition=1.0 (or asks to Explain/Define): award 1.0 for valid brief meaning/purpose ('def - defines function', 'r | Read'), and 0.5 when ONLY bare names/keywords appear without explanation.\n"
+            "5. Handwriting & OCR spelling tolerance: ignore minor OCR/handwriting typos (e.g., 'inheritane', 'enisting', 'membeis', 'repesent', 'retuen', 'architectural neural' for 'architecture neutral') whenever the intended technical term is clear. Deduct ONLY for genuine conceptual, structural, or syntax errors.\n"
+            "6. Full marks (`awarded_marks==max_marks`): leave `missing_points`, `incorrect_points`, `deduction_reasons` as `[]` and `improvement_feedback` as `''`. Partial/zero: concise lists + 1 short technical feedback sentence (ignore `[struck: ...]`; never guess `[illegible]`)."
         )
 
         sections: List[str] = []
@@ -883,6 +936,10 @@ class EvaluationService:
                             derived_deductions.append(unit.missing_or_incorrect)
 
                 subtotal = round(min(cat_max, cat_unit_sum), 2) if unit_dicts else 0.0
+                if not unit_dicts and cat_max > 0.0:
+                    raw_sub = float(getattr(cat, "subtotal_awarded", 0.0) or 0.0)
+                    if raw_sub > 0.0:
+                        subtotal = round(min(cat_max, raw_sub), 2)
                 total_awarded_sum += subtotal
                 norm_cat = {
                     "criterion_id": cid,
@@ -928,6 +985,37 @@ class EvaluationService:
                     cat_ref["subtotal_awarded"] = round(cat_ref["subtotal_awarded"] + add_val, 2)
                     total_awarded_sum = round(total_awarded_sum + add_val, 2)
                     gap = round(gap - add_val, 2)
+
+            # Synthesize scoring unit when an LLM omitted scoring_units on a category despite awarding marks
+            empty_cats = [c for c in norm_categories if not c["scoring_units"] and c["category_max_marks"] > 0.0]
+            if empty_cats:
+                gap = round(llm_target - total_awarded_sum, 2)
+                for c_ref in empty_cats:
+                    add_cat = round(min(c_ref["category_max_marks"] - c_ref["subtotal_awarded"], max(0.0, gap)), 2) if gap > 0 else 0.0
+                    c_awarded = round(c_ref["subtotal_awarded"] + add_cat, 2)
+                    if c_awarded > 0.0:
+                        c_ref["subtotal_awarded"] = c_awarded
+                        total_awarded_sum = round(total_awarded_sum + add_cat, 2)
+                        gap = round(gap - add_cat, 2)
+                        synth_unit = {
+                            "scoring_unit_id": f"{c_ref['criterion_id']}_summary",
+                            "expected_concept": c_ref["criterion_description"][:60],
+                            "student_evidence": "Evaluated against criterion",
+                            "is_correct": True,
+                            "marks_available": c_ref["category_max_marks"],
+                            "marks_awarded": c_awarded,
+                            "reason": "Partial credit" if c_awarded < c_ref["category_max_marks"] else "Valid",
+                            "missing_or_incorrect": "",
+                        }
+                        c_ref["scoring_units"].append(synth_unit)
+                        flat_steps.append(
+                            {
+                                "criterion": c_ref["criterion_description"],
+                                "max_marks": c_ref["category_max_marks"],
+                                "awarded_marks": c_awarded,
+                                "comment": synth_unit["reason"],
+                            }
+                        )
 
             clamped_awarded = round(max(0.0, min(total_awarded_sum, official_q_max)), 2)
         elif result.step_breakdown:
@@ -1355,8 +1443,17 @@ class EvaluationService:
         (no raw JSON fragments sent to teacher UI).
         Events: status -> evaluation_started -> (question_started -> [fallback] -> question_completed -> question_feedback)* -> evaluation_completed | evaluation_failed.
         """
-        primary_model = settings.LLM_MODEL.strip().strip("\"'") or "configured-primary"
-        fallback_model = settings.get_llm_fallback_model()
+        use_gemini_fast = bool(getattr(self.llm_provider, "prefer_gemini_eval", False))
+        primary_model = (
+            getattr(self.llm_provider, "gemini_model", settings.GEMINI_MODEL)
+            if use_gemini_fast
+            else (settings.LLM_MODEL.strip().strip("\"'") or "configured-primary")
+        )
+        fallback_model = (
+            (settings.LLM_MODEL.strip().strip("\"'") or settings.get_llm_fallback_model())
+            if use_gemini_fast
+            else settings.get_llm_fallback_model()
+        )
 
         try:
             if not sheet.extracted_data:

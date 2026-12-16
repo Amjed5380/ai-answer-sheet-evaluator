@@ -5,6 +5,7 @@ import re
 import threading
 from dataclasses import dataclass
 from typing import Type, TypeVar, Optional, Any, Tuple, Iterator, Dict
+import httpx
 from pydantic import BaseModel, ValidationError
 from google import genai
 from google.genai import types
@@ -109,6 +110,7 @@ class LLMProvider:
         gemini_api_key: Optional[str] = None,
         gemini_model: Optional[str] = None,
         gemini_fallback_enabled: Optional[bool] = None,
+        prefer_gemini_eval: Optional[bool] = None,
     ):
         self._api_key = api_key
         self.base_url = base_url or settings.OPENROUTER_BASE_URL
@@ -134,6 +136,16 @@ class LLMProvider:
         self._gemini_client: Optional[genai.Client] = None
         self._lock = threading.Lock()
         self._thread_local = threading.local()
+        self._unsupported_gemini_schemas: set[str] = set()
+        if prefer_gemini_eval is not None:
+            self.prefer_gemini_eval = prefer_gemini_eval
+        else:
+            self.prefer_gemini_eval = bool(
+                settings.GEMINI_FAST_EVAL_ENABLED
+                and self._api_key is None
+                and self._gemini_api_key is None
+                and self._can_use_gemini_fallback()
+            )
         self.last_metadata: Optional[LLMExecutionMetadata] = None
         self._last_structured_mode: str = "json_object"
 
@@ -192,7 +204,7 @@ class LLMProvider:
                 self._client = OpenAI(
                     api_key=key,
                     base_url=self.base_url,
-                    timeout=self.timeout,
+                    timeout=httpx.Timeout(self.timeout, connect=min(6.0, self.timeout)),
                     default_headers={
                         "HTTP-Referer": "http://localhost:8000",
                         "X-Title": "AI Answer Sheet Evaluator",
@@ -247,6 +259,16 @@ class LLMProvider:
             return True, f"api_status_{status}"
         if isinstance(error, (ValidationError, json.JSONDecodeError, ValueError)):
             return True, "schema_validation_error"
+        gemini_code = getattr(error, "code", None)
+        if isinstance(gemini_code, int):
+            if gemini_code == 429:
+                return True, "rate_limit"
+            if gemini_code >= 500:
+                return True, "server_error"
+            if gemini_code in (401, 403):
+                return False, f"http_status_{gemini_code}"
+        if isinstance(error, (TimeoutError, ConnectionError, httpx.TimeoutException)):
+            return True, "connection_or_timeout"
 
         return False, "unexpected_error"
 
@@ -314,7 +336,10 @@ class LLMProvider:
                     isinstance(e, (RateLimitError, InternalServerError, APIConnectionError, APITimeoutError))
                     or (status_code and (status_code == 429 or status_code >= 500))
                 )
-                if is_retryable and attempt < self.max_retries and not self._is_daily_quota_error(e):
+                skip_retry_for_gemini = (
+                    isinstance(e, APITimeoutError) and self._can_use_gemini_fallback()
+                )
+                if is_retryable and attempt < self.max_retries and not self._is_daily_quota_error(e) and not skip_retry_for_gemini:
                     delay = min(self.base_delay * (2 ** (attempt - 1)) + random.uniform(0.1, 0.5), 30.0)
                     logger.warning(
                         f"LLM API transient error on model '{model}' (status={status_code}): {e}. "
@@ -381,7 +406,10 @@ class LLMProvider:
             response_format=response_format,
             stream=True,
         )
+        deadline = time.monotonic() + max(float(self.timeout or 20.0), 1.0)
         for chunk in stream:
+            if time.monotonic() > deadline:
+                raise APITimeoutError(request=httpx.Request("POST", self.base_url))
             reasoning_delta, content_delta = self._extract_delta_parts(chunk)
             if reasoning_delta or content_delta:
                 yield reasoning_delta, content_delta
@@ -561,40 +589,76 @@ class LLMProvider:
         """Execute structured JSON generation using Gemini as fallback, with 1 self-repair turn."""
         combined_system, messages = self._build_json_messages(prompt, schema, system_prompt)
         user_text = str(messages[-1]["content"])
+        schema_cache_key = f"{self.gemini_model}:{schema.__name__}"
 
         def _invoke(contents: Any, sys_inst: Optional[str]) -> str:
-            try:
-                self._set_structured_mode("gemini_json_schema")
-                resp = self.gemini_client.models.generate_content(
-                    model=self.gemini_model,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        temperature=temperature,
-                        response_mime_type="application/json",
-                        response_schema=schema,
-                        system_instruction=sys_inst or None,
-                    ),
-                )
-                return resp.text or ""
-            except Exception as schema_err:
-                err_low = str(schema_err).lower()
-                if "invalid_argument" in err_low or "response_schema" in err_low or "schema" in err_low or "400" in err_low:
-                    logger.warning(
-                        f"Gemini '{self.gemini_model}' rejected response_schema ({schema_err}); "
-                        f"retrying with response_mime_type='application/json'..."
+            skip_schema = (
+                schema_cache_key in self._unsupported_gemini_schemas
+                or "exclusiveMinimum" in str(messages[0].get("content", ""))
+            )
+            max_gemini_attempts = 2 if self.prefer_gemini_eval else 1
+            for g_try in range(max_gemini_attempts):
+                try:
+                    if skip_schema:
+                        self._set_structured_mode("gemini_json_object")
+                        resp = self.gemini_client.models.generate_content(
+                            model=self.gemini_model,
+                            contents=contents,
+                            config=types.GenerateContentConfig(
+                                temperature=temperature,
+                                response_mime_type="application/json",
+                                system_instruction=sys_inst or None,
+                            ),
+                        )
+                        return resp.text or ""
+                    try:
+                        self._set_structured_mode("gemini_json_schema")
+                        resp = self.gemini_client.models.generate_content(
+                            model=self.gemini_model,
+                            contents=contents,
+                            config=types.GenerateContentConfig(
+                                temperature=temperature,
+                                response_mime_type="application/json",
+                                response_schema=schema,
+                                system_instruction=sys_inst or None,
+                            ),
+                        )
+                        return resp.text or ""
+                    except Exception as schema_err:
+                        err_low = str(schema_err).lower()
+                        if "invalid_argument" in err_low or "response_schema" in err_low or "schema" in err_low or "400" in err_low or "extra_forbidden" in err_low:
+                            with self._lock:
+                                self._unsupported_gemini_schemas.add(schema_cache_key)
+                            logger.warning(
+                                f"Gemini '{self.gemini_model}' rejected response_schema ({schema_err}); "
+                                f"switching to response_mime_type='application/json'..."
+                            )
+                            skip_schema = True
+                            self._set_structured_mode("gemini_json_object")
+                            resp = self.gemini_client.models.generate_content(
+                                model=self.gemini_model,
+                                contents=contents,
+                                config=types.GenerateContentConfig(
+                                    temperature=temperature,
+                                    response_mime_type="application/json",
+                                    system_instruction=sys_inst or None,
+                                ),
+                            )
+                            return resp.text or ""
+                        raise
+                except Exception as transient_err:
+                    code = getattr(transient_err, "code", None)
+                    msg_low = str(transient_err).lower()
+                    is_transient = (
+                        (isinstance(code, int) and (code == 429 or code >= 500))
+                        or "503" in msg_low
+                        or "unavailable" in msg_low
                     )
-                    self._set_structured_mode("gemini_json_object")
-                    resp = self.gemini_client.models.generate_content(
-                        model=self.gemini_model,
-                        contents=contents,
-                        config=types.GenerateContentConfig(
-                            temperature=temperature,
-                            response_mime_type="application/json",
-                            system_instruction=sys_inst or None,
-                        ),
-                    )
-                    return resp.text or ""
-                raise
+                    if is_transient and g_try + 1 < max_gemini_attempts:
+                        time.sleep(1.0)
+                        continue
+                    raise
+            raise RuntimeError("Gemini invocation exhausted retries.")
 
         attempts_used = 1
         raw_output = _invoke(user_text, combined_system)
@@ -748,6 +812,47 @@ class LLMProvider:
         fallback = fallback_model or settings.get_llm_fallback_model()
         start_time = time.time()
 
+        use_gemini_primary = bool(
+            model is None and self.prefer_gemini_eval and self._can_use_gemini_fallback()
+        )
+        if use_gemini_primary:
+            try:
+                result, attempts = self._gemini_generate_json(
+                    prompt=prompt,
+                    schema=schema,
+                    system_prompt=system_prompt,
+                    temperature=temperature,
+                )
+                duration = round(time.time() - start_time, 3)
+                self._set_metadata(
+                    LLMExecutionMetadata(
+                        primary_model=self.gemini_model,
+                        fallback_model=primary,
+                        model_used=self.gemini_model,
+                        fallback_activated=False,
+                        fallback_reason=None,
+                        attempts=attempts,
+                        duration_seconds=duration,
+                        status="success",
+                        error_category=None,
+                        fallback_enabled=self.fallback_enabled,
+                        structured_output_mode=self._get_structured_mode(),
+                    )
+                )
+                logger.info(
+                    f"LLM evaluation succeeded on fast Gemini model '{self.gemini_model}' "
+                    f"(schema={schema.__name__}, attempts={attempts}, duration={duration}s)"
+                )
+                return result
+            except Exception as gemini_primary_err:
+                is_eligible, error_cat = self._is_eligible_for_fallback(gemini_primary_err)
+                logger.warning(
+                    f"Fast Gemini model '{self.gemini_model}' failed ({error_cat}: {gemini_primary_err}); "
+                    f"falling back to OpenRouter '{primary}'..."
+                )
+                if not is_eligible:
+                    raise
+
         # Step 1: Attempt evaluation using primary model
         try:
             result, attempts = self._execute_single_model_json(
@@ -837,7 +942,10 @@ class LLMProvider:
                 raise primary_error
 
             fallback_reason = f"{error_cat}: {str(primary_error)}"
-            skip_openrouter = self._is_daily_quota_error(primary_error) and can_gemini
+            skip_openrouter = can_gemini and (
+                self._is_daily_quota_error(primary_error)
+                or isinstance(primary_error, (APITimeoutError, ValidationError, json.JSONDecodeError))
+            )
             last_fallback_model = fallback
             last_fallback_error: Optional[Exception] = None
 
@@ -984,6 +1092,59 @@ class LLMProvider:
         fallback = fallback_model or settings.get_llm_fallback_model()
         start_time = time.time()
 
+        use_gemini_primary = bool(
+            model is None and self.prefer_gemini_eval and self._can_use_gemini_fallback()
+        )
+        if use_gemini_primary:
+            yield {
+                "event": "model_started",
+                "model": self.gemini_model,
+                "message": f"Connecting to {self.gemini_model}...",
+            }
+            yield {
+                "event": "status",
+                "stage": "generating_evaluation",
+                "model": self.gemini_model,
+                "message": f"Evaluating answer with {self.gemini_model}...",
+            }
+            try:
+                gemini_result, gemini_attempts = self._gemini_generate_json(
+                    prompt=prompt,
+                    schema=schema,
+                    system_prompt=system_prompt,
+                    temperature=temperature,
+                )
+                duration = round(time.time() - start_time, 3)
+                meta = self._set_metadata(
+                    LLMExecutionMetadata(
+                        primary_model=self.gemini_model,
+                        fallback_model=primary,
+                        model_used=self.gemini_model,
+                        fallback_activated=False,
+                        fallback_reason=None,
+                        attempts=gemini_attempts,
+                        duration_seconds=duration,
+                        status="success",
+                        error_category=None,
+                        fallback_enabled=self.fallback_enabled,
+                        structured_output_mode=self._get_structured_mode(),
+                    )
+                )
+                yield {"event": "result", "result": gemini_result, "metadata": meta}
+                return
+            except Exception as gemini_primary_err:
+                logger.warning(
+                    f"Fast Gemini model '{self.gemini_model}' failed streamed evaluation ({gemini_primary_err}); "
+                    f"switching to OpenRouter '{primary}'..."
+                )
+                yield {
+                    "event": "fallback",
+                    "primary_model": self.gemini_model,
+                    "fallback_model": primary,
+                    "error_category": "gemini_unavailable",
+                    "message": f"Gemini temporarily busy; switching to '{primary}'...",
+                }
+
         try:
             final_result = None
             attempts = 1
@@ -1057,7 +1218,10 @@ class LLMProvider:
                 raise primary_error
 
             fallback_reason = f"{error_cat}: {str(primary_error)}"
-            skip_openrouter = self._is_daily_quota_error(primary_error) and can_gemini
+            skip_openrouter = can_gemini and (
+                self._is_daily_quota_error(primary_error)
+                or isinstance(primary_error, (APITimeoutError, ValidationError, json.JSONDecodeError))
+            )
             last_fallback_model = fallback
             last_fallback_error: Optional[Exception] = None
 
@@ -1236,7 +1400,10 @@ class LLMProvider:
                 raise primary_error
 
             fallback_reason = f"{error_cat}: {str(primary_error)}"
-            skip_openrouter = self._is_daily_quota_error(primary_error) and can_gemini
+            skip_openrouter = can_gemini and (
+                self._is_daily_quota_error(primary_error)
+                or isinstance(primary_error, (APITimeoutError, ValidationError, json.JSONDecodeError))
+            )
             last_fallback_model = fallback
             last_fallback_error: Optional[Exception] = None
 
@@ -1373,7 +1540,10 @@ class LLMProvider:
                 raise primary_error
 
             fallback_reason = f"{error_cat}: {str(primary_error)}"
-            skip_openrouter = self._is_daily_quota_error(primary_error) and can_gemini
+            skip_openrouter = can_gemini and (
+                self._is_daily_quota_error(primary_error)
+                or isinstance(primary_error, (APITimeoutError, ValidationError, json.JSONDecodeError))
+            )
             last_fallback_model = fallback
             last_fallback_error: Optional[Exception] = None
 

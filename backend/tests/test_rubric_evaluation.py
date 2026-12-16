@@ -747,3 +747,97 @@ def test_17_em_dash_any_n_parsing_and_valid_zero_unit_recovery(tmp_path):
     assert awarded == 4.0
     assert all(c["subtotal_awarded"] == 1.0 for c in norm_cats)
 
+
+def test_18_diagram_formatting_duplicate_label_repair_and_empty_category_recovery(tmp_path):
+    """
+    Verify:
+    1. _format_structured_diagram exposes component/connection counts, containers, and arrows.
+    2. Sequential OCR duplicate labels (e.g. [4, 6, 6, 7] when 5 is in ref_map) heal Q6->Q5 automatically.
+    3. Empty scoring_units: [] categories recover allocated marks from subtotal_awarded / awarded_marks.
+    """
+    from app.services.evaluation_service import EvaluationService, _QuestionEvalBundle, format_answer_content
+    from app.services.storage_service import LocalStorageProvider
+
+    formatted = format_answer_content({
+        "question_number": "3",
+        "content_blocks": [
+            {
+                "type": "visual",
+                "visual_type": "block_diagram",
+                "structured_diagram": {
+                    "visual_type": "block_diagram",
+                    "visual_description": "JVM Architecture",
+                    "components": [
+                        {"id": "c1", "label": "Class Loader", "position": "top", "container_id": None},
+                        {"id": "c2", "label": "Runtime Data Area", "position": "middle", "container_id": None},
+                        {"id": "c3", "label": "Heap", "position": "inside", "container_id": "c2"},
+                    ],
+                    "connections": [
+                        {"source": "c1", "target": "c2", "direction": "bidirectional", "orientation": "vertical"}
+                    ],
+                },
+            }
+        ],
+    })
+    assert "components=3, connections=1" in formatted
+    assert "c3='Heap' [inside] (inside Runtime Data Area)" in formatted
+    assert "Class Loader <-> Runtime Data Area" in formatted
+
+    # Empty scoring_units recovery (e.g. Q9 with c1=1.0, c2..c4 scoring_units=[], total=3.0)
+    svc = EvaluationService(
+        storage=LocalStorageProvider(tmp_path),
+        vector_store=MagicMock(),
+        llm_provider=MagicMock(),
+    )
+    bundle = _QuestionEvalBundle(
+        q_no="9",
+        sub_q="",
+        label="9",
+        max_marks=5.0,
+        student_answer="class blueprint, object entity, syntax, example",
+        marking_schemes=["Class def 1, Object def 1, Syntax 1, Example 2"],
+        answer_keys=[],
+        lecture_notes=[],
+    )
+    llm_res = QuestionEvaluationOutput(
+        max_marks=5.0,
+        awarded_marks=3.0,
+        categories=[
+            RubricCategoryEval(
+                criterion_id="c1",
+                criterion_description="Class definition",
+                category_max_marks=1.0,
+                scoring_units=[ScoringUnitEval(scoring_unit_id="s1", expected_concept="blueprint", student_evidence="blueprint", is_correct=True, marks_available=1.0, marks_awarded=1.0, reason="Valid")],
+            ),
+            RubricCategoryEval(criterion_id="c2", criterion_description="Object definition", category_max_marks=1.0, scoring_units=[]),
+            RubricCategoryEval(criterion_id="c3", criterion_description="Correct syntax", category_max_marks=1.0, scoring_units=[]),
+            RubricCategoryEval(criterion_id="c4", criterion_description="Suitable example", category_max_marks=2.0, scoring_units=[]),
+        ],
+    )
+    awarded, norm_cats, _, _ = svc._normalize_and_score_question(bundle, llm_res)
+    assert awarded == 3.0
+    assert norm_cats[1]["subtotal_awarded"] == 1.0
+    assert len(norm_cats[1]["scoring_units"]) == 1
+    assert norm_cats[2]["subtotal_awarded"] == 1.0
+
+    # Sequential OCR duplicate label repair
+    fake_vs = MagicMock()
+    fake_vs.get_by_filter.return_value = [
+        {"text": "Question 4 [Max Marks: 5]", "metadata": {"doc_type": "answer_key", "question_no": "4", "sub_question": "", "max_marks": 5.0}},
+        {"text": "Question 5 [Max Marks: 7]", "metadata": {"doc_type": "answer_key", "question_no": "5", "sub_question": "", "max_marks": 7.0}},
+        {"text": "Question 6 [Max Marks: 5]", "metadata": {"doc_type": "answer_key", "question_no": "6", "sub_question": "", "max_marks": 5.0}},
+    ]
+    svc2 = EvaluationService(storage=LocalStorageProvider(tmp_path), vector_store=fake_vs, llm_provider=MagicMock())
+    bundles, _ = svc2._collect_exam_context(
+        basket_id=1,
+        answers=[
+            {"question_number": "4", "content_blocks": [{"type": "text", "text": "Features"}]},
+            {"question_number": "6", "content_blocks": [{"type": "text", "text": "Functions answer"}]},
+            {"question_number": "6", "content_blocks": [{"type": "text", "text": "Lambda answer"}]},
+        ],
+        default_max_marks=10.0,
+    )
+    by_lbl = {b.label: b.student_answer for b in bundles}
+    assert "Functions answer" in by_lbl["5"]
+    assert "Lambda answer" in by_lbl["6"]
+

@@ -659,14 +659,26 @@ class QuestionEvaluationOutput(BaseModel):
     @field_validator(
         "categories",
         "step_breakdown",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_null_list(cls, v: Any) -> Any:
+        return [] if v is None else v
+
+    @field_validator(
         "missing_points",
         "incorrect_points",
         "deduction_reasons",
         mode="before",
     )
     @classmethod
-    def _coerce_null_list(cls, v: Any) -> Any:
-        return [] if v is None else v
+    def _coerce_str_or_null_list(cls, v: Any) -> Any:
+        if v is None:
+            return []
+        if isinstance(v, str):
+            cleaned = v.strip()
+            return [cleaned] if cleaned else []
+        return v
 
 
 class SingleQuestionBatchEval(QuestionEvaluationOutput):

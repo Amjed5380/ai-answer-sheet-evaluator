@@ -17,7 +17,7 @@ import {
 import ExamTutorChat from '../components/ExamTutorChat';
 import PDFViewer from '../components/PDFViewer';
 import StudentQuestionEvaluationCard from '../components/StudentQuestionEvaluationCard';
-import { fetchStudentExamPdfBlob, getStudentExamDetail } from '../services/api';
+import { fetchStudentExamPdfBlob, getCachedApiData, getStudentExamDetail } from '../services/api';
 
 function formatDate(isoStr) {
   if (!isoStr) return '—';
@@ -31,10 +31,11 @@ function formatDate(isoStr) {
 }
 
 export default function StudentResultPage({ sheetId, onBack }) {
-  const [exam, setExam] = useState(null);
+  const initialExam = getCachedApiData(`/api/student/exams/${sheetId}`);
+  const [exam, setExam] = useState(initialExam);
   const [pdfBlobUrl, setPdfBlobUrl] = useState(null);
   const [pdfError, setPdfError] = useState('');
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!initialExam);
   const [error, setError] = useState('');
 
   // Mobile/stacked tab: 'evaluation' | 'pdf'
@@ -49,25 +50,37 @@ export default function StudentResultPage({ sheetId, onBack }) {
     let createdUrl = null;
 
     async function load() {
-      setLoading(true);
+      const cached = getCachedApiData(`/api/student/exams/${sheetId}`);
+      if (!cached) setLoading(true);
       setError('');
       setPdfError('');
-      try {
-        const detail = await getStudentExamDetail(sheetId);
-        if (active) setExam(detail);
 
-        try {
-          const blob = await fetchStudentExamPdfBlob(sheetId, { download: false });
-          createdUrl = URL.createObjectURL(blob);
-          if (active) setPdfBlobUrl(createdUrl);
-        } catch (pdfErr) {
+      const detailPromise = getStudentExamDetail(sheetId)
+        .then((detail) => {
+          if (active) setExam(detail);
+        })
+        .catch((err) => {
+          if (active && !cached) setError(err.message || 'Failed to load examination results.');
+        })
+        .finally(() => {
+          if (active) setLoading(false);
+        });
+
+      const pdfPromise = fetchStudentExamPdfBlob(sheetId, { download: false })
+        .then((blob) => {
+          const url = URL.createObjectURL(blob);
+          if (!active) {
+            URL.revokeObjectURL(url);
+            return;
+          }
+          createdUrl = url;
+          setPdfBlobUrl(url);
+        })
+        .catch((pdfErr) => {
           if (active) setPdfError(pdfErr.message || 'Original PDF is unavailable.');
-        }
-      } catch (err) {
-        if (active) setError(err.message || 'Failed to load examination results.');
-      } finally {
-        if (active) setLoading(false);
-      }
+        });
+
+      await Promise.all([detailPromise, pdfPromise]);
     }
 
     load();

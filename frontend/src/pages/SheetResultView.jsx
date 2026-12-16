@@ -18,6 +18,7 @@ import JSONViewer from '../components/JSONViewer';
 import QuestionCard from '../components/QuestionCard';
 import {
   fetchSheetPdfBlobUrl,
+  getCachedApiData,
   getSheetDetail,
   overrideEvaluation,
   publishSheet,
@@ -59,10 +60,11 @@ function getStatusPillClasses(evalStatus) {
 }
 
 export default function SheetResultView({ sheetId, onBack }) {
-  const [sheet, setSheet] = useState(null);
+  const initialSheet = getCachedApiData(`/api/sheets/${sheetId}`);
+  const [sheet, setSheet] = useState(initialSheet);
   const [leftTab, setLeftTab] = useState('digitized'); // 'digitized' | 'pdf' | 'json'
   const [pdfBlobUrl, setPdfBlobUrl] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!initialSheet);
   const [error, setError] = useState('');
   const [publishing, setPublishing] = useState(false);
   const [editingEvalId, setEditingEvalId] = useState(null);
@@ -89,20 +91,35 @@ export default function SheetResultView({ sheetId, onBack }) {
     let createdUrl = null;
 
     async function load() {
-      setLoading(true);
+      const cached = getCachedApiData(`/api/sheets/${sheetId}`);
+      if (!cached) setLoading(true);
       setError('');
-      try {
-        const data = await getSheetDetail(sheetId);
-        if (active) setSheet(data);
 
-        const url = await fetchSheetPdfBlobUrl(sheetId);
-        createdUrl = url;
-        if (active) setPdfBlobUrl(url);
-      } catch (err) {
-        if (active) setError(err.message || 'Failed to load sheet results.');
-      } finally {
-        if (active) setLoading(false);
-      }
+      const detailPromise = getSheetDetail(sheetId)
+        .then((data) => {
+          if (active) setSheet(data);
+        })
+        .catch((err) => {
+          if (active && !cached) setError(err.message || 'Failed to load sheet results.');
+        })
+        .finally(() => {
+          if (active) setLoading(false);
+        });
+
+      const pdfPromise = fetchSheetPdfBlobUrl(sheetId)
+        .then((url) => {
+          if (!active) {
+            if (url) URL.revokeObjectURL(url);
+            return;
+          }
+          createdUrl = url;
+          setPdfBlobUrl(url);
+        })
+        .catch(() => {
+          // PDF preview optional; keep detail view responsive
+        });
+
+      await Promise.all([detailPromise, pdfPromise]);
     }
 
     load();
@@ -211,15 +228,6 @@ export default function SheetResultView({ sheetId, onBack }) {
 
   return (
     <div className="w-full px-4 py-6 sm:px-6 lg:px-8">
-      <button
-        type="button"
-        onClick={onBack}
-        className="mb-4 inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-[#800020]"
-      >
-        <ArrowLeft className="h-4 w-4" />
-        Back to Exam Sheets
-      </button>
-
       {error && (
         <div className="mb-4 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
           <AlertCircle className="h-4 w-4 shrink-0" />

@@ -784,3 +784,44 @@ def test_embedding_daily_quota_fails_fast_without_retry(tmp_path):
         with pytest.raises(RateLimitError, match="free-models-per-day"):
             provider.embed_query("test query")
     assert mock_embed.call_count == 1
+
+
+def test_prefer_gemini_eval_fast_path_and_openrouter_fallback():
+    """prefer_gemini_eval uses Gemini first for speed and falls back to OpenRouter on Gemini 503."""
+    provider = LLMProvider(
+        api_key="mock_key",
+        max_retries=0,
+        base_delay=0.01,
+        gemini_api_key="mock_gemini_key",
+        gemini_model="gemini-3.5-flash-lite",
+        gemini_fallback_enabled=True,
+        prefer_gemini_eval=True,
+    )
+    mock_gemini_client = MagicMock()
+    mock_gemini_client.models.generate_content.return_value = MagicMock(
+        text='{"marks": 4.0, "feedback": "Fast Gemini eval"}'
+    )
+    provider._gemini_client = mock_gemini_client
+
+    with patch.object(provider.client.chat.completions, "create") as mock_or:
+        events = list(
+            provider.stream_json_with_metadata(
+                prompt="Grade Q1",
+                schema=DummyRubric,
+            )
+        )
+    assert mock_or.call_count == 0
+    assert events[-1]["event"] == "result"
+    assert events[-1]["result"].marks == 4.0
+    assert events[-1]["metadata"].model_used == "gemini-3.5-flash-lite"
+
+    # Now simulate Gemini 503 UNAVAILABLE -> falls back cleanly to OpenRouter
+    err_503 = RuntimeError("503 UNAVAILABLE")
+    err_503.code = 503
+    mock_gemini_client.models.generate_content.side_effect = err_503
+    good_or = MagicMock(choices=[MagicMock(message=MagicMock(content='{"marks": 3.5, "feedback": "OpenRouter fallback"}'))])
+    with patch.object(provider.client.chat.completions, "create", return_value=good_or) as mock_or:
+        res = provider.generate_json(prompt="Grade Q1", schema=DummyRubric)
+    assert mock_or.call_count == 1
+    assert res.marks == 3.5
+    assert res.feedback == "OpenRouter fallback"
