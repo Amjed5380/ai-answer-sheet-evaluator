@@ -20,7 +20,11 @@ from app.utils.logging_config import logger
 
 _SUBPART_LINE_RE = re.compile(
     r"(?im)^[ \t]*(?:sub[-\s]*question\s*)?(?:\(\s*([a-z]|[ivx]{1,4})\s*\)|([a-z])\)|([a-z])\.)"
-    r"[ \t]+(.+?)(?:[\[\(]\s*(\d+(?:\.\d+)?)\s*marks?\s*[\]\)]|[–\-]\s*(\d+(?:\.\d+)?)\s*marks?)?$"
+    r"[ \t\xa0]+(.+?)(?:[\[\(]\s*(\d+(?:\.\d+)?)\s*marks?\s*[\]\)]|[–\-]\s*(\d+(?:\.\d+)?)\s*marks?)?$"
+)
+_INLINE_SUBPART_SPLIT_RE = re.compile(
+    r"[ \t\xa0]{2,}(?=(?:sub[-\s]*question\s*)?(?:\(\s*(?:[a-z]|[ivx]{1,4})\s*\)|[a-z]\))[ \t\xa0]+)",
+    re.IGNORECASE,
 )
 _OR_CHOICE_RE = re.compile(r"(?im)^\s*(?:OR|Either)\s*$")
 _ANY_CHOICE_RE = re.compile(
@@ -192,24 +196,33 @@ def parse_question_paper_text_fallback(text: str, filename: str = "question_pape
                 )
             )
         else:
-            # Inspect body lines for nested subparts like "(a) Define class [2 marks]"
+            # Inspect body lines for nested subparts like "(a) Define class [2 marks]" or "(a) A   (b) B"
             nested_subs: List[QuestionPaperSubQuestion] = []
             for ln in body_lines[1:]:
-                m = _SUBPART_LINE_RE.match(ln)
-                if m:
-                    s_code = (m.group(1) or m.group(2) or m.group(3) or "").lower()
-                    s_txt = (m.group(4) or "").strip()
-                    s_marks_str = m.group(5) or m.group(6)
-                    s_marks = float(s_marks_str) if s_marks_str else 0.0
-                    if s_code and not any(ns.sub_question == s_code for ns in nested_subs):
-                        nested_subs.append(
-                            QuestionPaperSubQuestion(
-                                sub_question=s_code,
-                                label=format_q_label(q_no, s_code),
-                                question_text=s_txt,
-                                max_marks=s_marks,
+                if not _SUBPART_LINE_RE.match(ln):
+                    continue
+                parts = [p.strip() for p in _INLINE_SUBPART_SPLIT_RE.split(ln) if p.strip()]
+                for part in parts:
+                    m = _SUBPART_LINE_RE.match(part)
+                    if m:
+                        s_code = (m.group(1) or m.group(2) or m.group(3) or "").lower()
+                        s_txt = (m.group(4) or "").strip()
+                        s_marks_str = m.group(5) or m.group(6)
+                        s_marks = float(s_marks_str) if s_marks_str else 0.0
+                        if s_code and not any(ns.sub_question == s_code for ns in nested_subs):
+                            nested_subs.append(
+                                QuestionPaperSubQuestion(
+                                    sub_question=s_code,
+                                    label=format_q_label(q_no, s_code),
+                                    question_text=s_txt,
+                                    max_marks=s_marks,
+                                )
                             )
-                        )
+            if nested_subs and sec_marks > 0 and all(ns.max_marks == 0.0 for ns in nested_subs):
+                if (round(sec_marks * 2) % len(nested_subs)) == 0:
+                    even_marks = round(sec_marks / len(nested_subs), 2)
+                    for ns in nested_subs:
+                        ns.max_marks = even_marks
             q_obj = QuestionPaperQuestion(
                 question_number=q_no,
                 label=f"Q{q_no}",

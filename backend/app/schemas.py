@@ -608,10 +608,17 @@ class QuestionPaperQuestion(BaseModel):
     question_number: str = Field(..., description="Canonical main question number string e.g. '1', '2'")
     label: str = Field(..., description="Display label e.g. 'Q1'")
     question_text: str = Field(default="", description="Main question stem")
-    max_marks: float = Field(..., gt=0.0, description="Authoritative total maximum marks for this question")
+    max_marks: float = Field(..., ge=0.0, description="Authoritative total maximum marks for this question")
     is_compulsory: bool = Field(default=True, description="False if part of an optional OR/Any-N choice group")
     choice_group_id: Optional[str] = Field(default=None, description="Choice group ID if optional")
     sub_questions: List[QuestionPaperSubQuestion] = Field(default_factory=list)
+
+    @field_validator("max_marks")
+    @classmethod
+    def _validate_positive_max_marks(cls, v: float) -> float:
+        if v <= 0.0:
+            raise ValueError("max_marks must be greater than 0")
+        return v
 
 
 class InternalChoiceGroup(BaseModel):
@@ -619,15 +626,29 @@ class InternalChoiceGroup(BaseModel):
     description: str = Field(default="", description="Rule description e.g. 'Answer Q5(a) OR Q5(b)'")
     question_labels: List[str] = Field(default_factory=list, description="Included labels e.g. ['5(a)', '5(b)']")
     required_count: int = Field(default=1, ge=1)
-    max_group_marks: float = Field(..., gt=0.0)
+    max_group_marks: float = Field(..., ge=0.0)
+
+    @field_validator("max_group_marks")
+    @classmethod
+    def _validate_positive_group_marks(cls, v: float) -> float:
+        if v <= 0.0:
+            raise ValueError("max_group_marks must be greater than 0")
+        return v
 
 
 class QuestionPaperStructure(BaseModel):
     exam_title: Optional[str] = Field(default=None)
-    total_max_marks: float = Field(..., gt=0.0, description="Authoritative maximum total marks of the exam")
+    total_max_marks: float = Field(..., ge=0.0, description="Authoritative maximum total marks of the exam")
     instructions: List[str] = Field(default_factory=list)
     internal_choice_groups: List[InternalChoiceGroup] = Field(default_factory=list)
     questions: List[QuestionPaperQuestion] = Field(default_factory=list)
+
+    @field_validator("total_max_marks")
+    @classmethod
+    def _validate_positive_total_marks(cls, v: float) -> float:
+        if v <= 0.0:
+            raise ValueError("total_max_marks must be greater than 0")
+        return v
 
 
 class BasketBulkReleaseResponse(BaseModel):
@@ -821,8 +842,15 @@ class RubricCategoryEval(BaseModel):
 
 class QuestionEvaluationOutput(BaseModel):
     """Concise, structured rubric-aware grading output for one question."""
-    max_marks: float = Field(..., gt=0.0)
+    max_marks: float = Field(..., ge=0.0)
     awarded_marks: float = Field(..., ge=0.0)
+
+    @field_validator("max_marks")
+    @classmethod
+    def _validate_positive_eval_max_marks(cls, v: float) -> float:
+        if v <= 0.0:
+            raise ValueError("max_marks must be greater than 0")
+        return v
     categories: List[RubricCategoryEval] = Field(
         default_factory=list,
         description="Structured rubric categories containing independently evaluated scoring units. Required whenever rubric points exist."

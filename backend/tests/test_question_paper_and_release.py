@@ -340,4 +340,48 @@ def test_exam_bulk_release_permissions_and_withdraw(sqlite_env):
     unpub = client.post(f"/api/baskets/{basket.id}/unpublish", headers=ta_headers)
     assert unpub.status_code == 200
     assert unpub.json()["unpublished_count"] == 1
-    assert client.get("/api/student/exams/201", headers=stud_a_headers).status_code == 403
+    assert client.get(f"/api/student/exams/201", headers=stud_a_headers).status_code == 403
+
+
+def test_question_paper_standalone_marks_fallback_and_gemini_schema_compat():
+    from google.genai._transformers import t_schema
+    from pydantic import ValidationError
+    from app.services.question_paper_service import parse_question_paper_text_fallback
+
+    # 1. Gemini SDK schema transformation must NOT fail on exclusiveMinimum
+    schema_obj = t_schema(None, QuestionPaperStructure)
+    assert schema_obj is not None
+
+    # Positive mark validation still enforced in Python
+    with pytest.raises(ValidationError):
+        QuestionPaperQuestion(question_number="1", label="Q1", question_text="x", max_marks=0.0)
+
+    # 2. Standalone "<N> marks" lines + inline subparts extract exact per-question marks
+    qp_text = (
+        "MOHANDAS COLLEGE OF ENGINEERING AND TECHNOLOGY\n"
+        "PYTHON PROGRAMMING - QUESTION PAPER\n"
+        "Maximum Marks: 50\n"
+        "Q1.\nExplain collection types: List, Tuple, Set and Dictionary.\n6 marks\n"
+        "Q2.\nExplain any two built-in data types.\n3 marks\n"
+        "Q3.\nWhat is type conversion?\n5 marks\n"
+        "Q4.\nExplain five features of Python.\n5 marks\n"
+        "Q5.\nWhat are functions in Python?\n7 marks\n"
+        "Q6.\nWhat is a lambda function?\n5 marks\n"
+        "Q7.\nExplain exception handling.\n5 marks\n"
+        "Q8.\nExplain file handling.\n5 marks\n"
+        "Q9.\nDefine class and object.\n5 marks\n"
+        "Q10. Explain the following OOP concepts:\n"
+        "(a) Inheritance \xa0\xa0\xa0\xa0 (b) Polymorphism\n4 marks\n"
+    )
+    qp = parse_question_paper_text_fallback(qp_text, filename="Python_QP.pdf")
+    assert qp.total_max_marks == 50.0
+    marks_by_q = {q.question_number: q.max_marks for q in qp.questions}
+    assert marks_by_q == {
+        "1": 6.0, "2": 3.0, "3": 5.0, "4": 5.0, "5": 7.0,
+        "6": 5.0, "7": 5.0, "8": 5.0, "9": 5.0, "10": 4.0,
+    }
+    q10 = next(q for q in qp.questions if q.question_number == "10")
+    assert [(sq.label, sq.max_marks) for sq in q10.sub_questions] == [
+        ("10(a)", 2.0),
+        ("10(b)", 2.0),
+    ]

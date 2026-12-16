@@ -44,6 +44,12 @@ _BARE_Q_PATTERN = re.compile(
 _MARKS_PATTERN = re.compile(
     r"(?i)(?:max(?:imum)?\s*marks?\s*[:\-]?\s*(\d+(?:\.\d+)?)|[\[\(]\s*(\d+(?:\.\d+)?)\s*marks?\s*[\]\)])"
 )
+_STANDALONE_MARKS_LINE = re.compile(
+    r"(?im)^[ \t]*[\[\(]?\s*(\d+(?:\.\d+)?)\s*marks?\s*[\]\)]?[.\s]*$"
+)
+_TRAILING_DASH_MARKS = re.compile(
+    r"(?i)[–\-]\s*(\d+(?:\.\d+)?)\s*marks?\b"
+)
 
 _EXAM_TOTAL_PATTERN = re.compile(
     r"(?im)(?:max(?:imum)?\.?\s*marks?|total\s*marks?)\s*[:\-=]\s*(\d+(?:\.\d+)?)"
@@ -247,16 +253,30 @@ def extract_text_from_bytes(filename: str, content: bytes) -> str:
 
 
 def _extract_max_marks(segment_text: str) -> float:
-    """Parse optional marks allocation from the header/opening of a question segment."""
+    """Parse marks allocation from header/opening or standalone marks line in a question segment."""
     head = "\n".join(segment_text.splitlines()[:3])
     match = _MARKS_PATTERN.search(head)
-    if not match:
-        return 0.0
-    val = match.group(1) or match.group(2)
-    try:
-        return float(val)
-    except (TypeError, ValueError):
-        return 0.0
+    if match:
+        val = match.group(1) or match.group(2)
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            pass
+
+    standalone = _STANDALONE_MARKS_LINE.search(segment_text)
+    if standalone:
+        try:
+            return float(standalone.group(1))
+        except (TypeError, ValueError):
+            pass
+
+    dash_match = _TRAILING_DASH_MARKS.search(head)
+    if dash_match:
+        try:
+            return float(dash_match.group(1))
+        except (TypeError, ValueError):
+            pass
+    return 0.0
 
 
 def _split_long_text(text: str, chunk_size: int = 900, overlap: int = 150) -> List[str]:
